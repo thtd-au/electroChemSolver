@@ -8,6 +8,7 @@ namespace Foam
 
 class multiplicativeMonod : public reactionModel
 {
+protected:
     enum formType { firstOrder, monod };
 
     labelList substrateIndices_;

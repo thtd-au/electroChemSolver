@@ -799,6 +799,61 @@ tmp<volScalarField> reactionManager::source
 }
 
 
+tmp<volScalarField> reactionManager::implicitConsumption
+(
+    const label speciesI,
+    scalarField& rhsCorrection
+) const
+{
+    if (speciesI < 0 || speciesI >= species_.size())
+        FatalErrorInFunction << "Invalid species index " << speciesI << exit(FatalError);
+
+    tmp<volScalarField> tSink
+    (
+        new volScalarField
+        (
+            IOobject("implicitSink_" + species_[speciesI], mesh_.time().timeName(),
+                mesh_, IOobject::NO_READ, IOobject::NO_WRITE, false),
+            mesh_, dimensionedScalar("zero", dimless/dimTime, 0.0)
+        )
+    );
+    scalarField& sink = tSink.ref().primitiveFieldRef();
+    rhsCorrection.setSize(mesh_.nCells(), 0.0);
+    rhsCorrection = 0.0;
+
+    scalarField concentrations(species_.size(), 0.0);
+    scalarField nu(species_.size(), 0.0);
+    forAll(kineticReactionIndices_, k)
+    {
+        const reactionRecord& rec = reactions_[kineticReactionIndices_[k]];
+        const scalar stoich = reactionStoich(rec, speciesI);
+        if (stoich >= 0.0) continue;
+
+        nu = 0.0;
+        forAll(rec.speciesIndices, j)
+            nu[rec.speciesIndices[j]] = rec.stoichCoeffs[j];
+        forAll(sink, celli)
+        {
+            forAll(c_, j) concentrations[j] = c_[j][celli];
+            const scalar coeff = rec.model->implicitConsumptionCoefficient
+                (celli, speciesI, concentrations, nu);
+            if (!std::isfinite(coeff) || coeff < 0.0)
+                FatalErrorInFunction
+                    << "Invalid implicit consumption coefficient in reaction "
+                    << rec.name << " for " << species_[speciesI]
+                    << " at local cell " << celli << ": " << coeff
+                    << exit(FatalError);
+            // The physical frozen source contains -coeff*c_ref plus
+            // the threshold shift. Add +coeff*c_ref to the RHS and
+            // +coeff*c_new to the matrix diagonal: at c_new=c_ref this
+            // gives the identical physical rate, including thresholds.
+            sink[celli] += coeff;
+            rhsCorrection[celli] += coeff*concentrations[speciesI];
+        }
+    }
+    return tSink;
+}
+
 void reactionManager::setTransportResponse(const label speciesI, const fvScalarMatrix& cEqn)
 {
     if (!nEquilibriumReactions()) return;

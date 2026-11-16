@@ -55,6 +55,16 @@ public:
         const scalarField& nu
     ) const;
 
+    // Positive diagonal coefficient [1/s] for an implicit kinetic sink.
+    // Default zero retains the original explicit treatment for all other models.
+    virtual scalar implicitConsumptionCoefficient
+    (
+        const label celli,
+        const label speciesI,
+        const scalarField& concentrations,
+        const scalarField& nu
+    ) const { return 0.0; }
+
     virtual void equilibriumResidualAndJacobian
     (
         const label celli,
@@ -212,6 +222,15 @@ public:
         const label speciesI,
         scalarField* kineticSource = nullptr,
         scalarField* equilibriumSource = nullptr
+    ) const;
+
+    // Return positive diagonal sink [1/s]; rhsCorrection [mol/m3/s]
+    // offsets the frozen source so the original physical rate is unchanged
+    // when evaluated at the frozen Picard concentration.
+    tmp<volScalarField> implicitConsumption
+    (
+        const label speciesI,
+        scalarField& rhsCorrection
     ) const;
 
     void setTransportResponse

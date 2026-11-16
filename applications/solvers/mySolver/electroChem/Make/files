@@ -2,6 +2,7 @@ electroChem.C
 
 reactionModels/reactionManager/reactionManager.C
 reactionModels/multiplicativeMonod/multiplicativeMonod.C
+reactionModels/semiImplicitMonod/semiImplicitMonod.C
 reactionModels/reversibleKineticReaction/reversibleKineticReaction.C
 reactionModels/fastEquilibriumReaction/fastEquilibriumReaction.C
 potentialModels/potentialManager/potentialManager.C
