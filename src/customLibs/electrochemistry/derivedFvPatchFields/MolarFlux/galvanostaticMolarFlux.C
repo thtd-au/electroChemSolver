@@ -62,6 +62,7 @@ galvanostaticMolarFlux::galvanostaticMolarFlux
     refValue() = 0.0;
     refGrad() = 0.0;
     valueFraction() = 0.0;
+    fvPatchField<scalar>::operator=(patchInternalField());
 }
 
 

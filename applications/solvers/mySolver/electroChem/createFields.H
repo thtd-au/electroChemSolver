@@ -1,3 +1,5 @@
+#include <cmath>
+
 #include "createRDeltaT.H"
 
 Info<< "Reading field p\n" << endl;
@@ -111,21 +113,21 @@ dimensionedScalar epsilon
     electroChemistry
 );
 
-if (T.value() <= SMALL)
+if (!std::isfinite(T.value()) || T.value() <= SMALL)
 {
     FatalIOErrorInFunction(electroChemistry)
         << "temperature must be positive"
         << exit(FatalIOError);
 }
 
-if (Fdim.value() <= SMALL)
+if (!std::isfinite(Fdim.value()) || Fdim.value() <= SMALL)
 {
     FatalIOErrorInFunction(electroChemistry)
         << "FaradayConstant must be positive"
         << exit(FatalIOError);
 }
 
-if (epsilon.value() <= SMALL)
+if (!std::isfinite(epsilon.value()) || epsilon.value() <= SMALL)
 {
     FatalIOErrorInFunction(electroChemistry)
         << "permittivity must be positive"
@@ -833,6 +835,59 @@ volScalarField phiE
     ),
     mesh
 );
+
+// One-time, processor-local validation of the disk-loaded potential.  No
+// boundary evaluate() or MPI collectives: do not change startup ordering.
+// A generous magnitude guard also catches finite garbage (e.g. 1e+232 V).
+// Override via controlDict/maxInitialPotentialMagnitude if necessary.
+const scalar maxInitialPotentialMagnitude =
+    runTime.controlDict().getOrDefault<scalar>
+    (
+        "maxInitialPotentialMagnitude", 1.0e6
+    );
+if
+(
+    !std::isfinite(maxInitialPotentialMagnitude)
+ || maxInitialPotentialMagnitude <= 0.0
+)
+{
+    FatalErrorInFunction
+        << "maxInitialPotentialMagnitude must be finite and positive"
+        << exit(FatalError);
+}
+
+const auto checkInitialPhiE = [&](const scalarField& values,
+                                  const string& location)
+{
+    forAll(values, facei)
+    {
+        if
+        (
+            !std::isfinite(values[facei])
+         || mag(values[facei]) > maxInitialPotentialMagnitude
+        )
+        {
+            FatalErrorInFunction
+                << "Invalid initial phiE on processor "
+                << Pstream::myProcNo() << ", " << location
+                << ", local index " << facei
+                << ": " << values[facei] << " V" << nl
+                << "Limit: " << maxInitialPotentialMagnitude
+                << " V (controlDict/maxInitialPotentialMagnitude)" << nl
+                << "Check phiE boundary initialization and input files."
+                << exit(FatalError);
+        }
+    }
+};
+checkInitialPhiE(phiE.primitiveField(), "internalField");
+forAll(phiE.boundaryField(), patchi)
+{
+    checkInitialPhiE
+    (
+        phiE.boundaryField()[patchi],
+        "patch " + mesh.boundary()[patchi].name()
+    );
+}
 
 // Register and populate the shared electrode currents before any boundary
 // evaluation, including the potential/model none initialization below.

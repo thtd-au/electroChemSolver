@@ -10,21 +10,94 @@ namespace Foam
 defineTypeNameAndDebug(zeroCurrentPotentialFlux, 0);
 addToRunTimeSelectionTable(fvPatchScalarField, zeroCurrentPotentialFlux, dictionary);
 addToRunTimeSelectionTable(fvPatchScalarField, zeroCurrentPotentialFlux, patchMapper);
-zeroCurrentPotentialFlux::zeroCurrentPotentialFlux(const fvPatch& p, const DimensionedField<scalar, volMesh>& f)
-: fixedGradientFvPatchScalarField(p, f) { gradient() = 0.0; }
-zeroCurrentPotentialFlux::zeroCurrentPotentialFlux(const fvPatch& p, const DimensionedField<scalar, volMesh>& f, const dictionary& dict)
-: fixedGradientFvPatchScalarField(p, f)
+
+// zeroCurrentPotentialFlux::zeroCurrentPotentialFlux
+//     (
+//         const fvPatch& p, 
+//         const DimensionedField<scalar, volMesh>& f
+//     )
+// : fixedGradientFvPatchScalarField(p, f) 
+//     { 
+//         gradient() = 0.0; 
+//     }
+zeroCurrentPotentialFlux::zeroCurrentPotentialFlux
+(
+    const fvPatch& p,
+    const DimensionedField<scalar, volMesh>& f
+)
+:
+    fixedGradientFvPatchScalarField(p, f)
 {
     gradient() = 0.0;
-    if (dict.found("gradient")) gradient() = scalarField("gradient", dict, p.size());
-    if (dict.found("value")) fvPatchField<scalar>::operator=(scalarField("value", dict, p.size()));
-    // Defer coupled lookup until all species/current fields are registered.
+    fvPatchField<scalar>::operator=(patchInternalField());
 }
-zeroCurrentPotentialFlux::zeroCurrentPotentialFlux(const zeroCurrentPotentialFlux& b, const fvPatch& p, const DimensionedField<scalar, volMesh>& f, const fvPatchFieldMapper& m)
+
+// zeroCurrentPotentialFlux::zeroCurrentPotentialFlux
+// (
+//     const fvPatch& p, 
+//     const DimensionedField<scalar, volMesh>& f, 
+//     const dictionary& dict
+// )
+// : fixedGradientFvPatchScalarField(p, f)
+// {
+//     gradient() = 0.0;
+//     if (dict.found("gradient")) gradient() = scalarField("gradient", dict, p.size());
+//     if (dict.found("value")) fvPatchField<scalar>::operator=(scalarField("value", dict, p.size()));
+//     // Defer coupled lookup until all species/current fields are registered.
+// }
+zeroCurrentPotentialFlux::zeroCurrentPotentialFlux
+(
+    const fvPatch& p,
+    const DimensionedField<scalar, volMesh>& f,
+    const dictionary& dict
+)
+:
+    fixedGradientFvPatchScalarField(p, f)
+{
+    gradient() = 0.0;
+
+    if (dict.found("gradient"))
+    {
+        gradient() = scalarField("gradient", dict, p.size());
+    }
+
+    if (dict.found("value"))
+    {
+        fvPatchField<scalar>::operator=
+        (
+            scalarField("value", dict, p.size())
+        );
+    }
+    else
+    {
+        fvPatchField<scalar>::operator=
+        (
+            patchInternalField()
+        );
+    }
+}
+zeroCurrentPotentialFlux::zeroCurrentPotentialFlux
+(
+    const zeroCurrentPotentialFlux& b, 
+    const fvPatch& p, 
+    const DimensionedField<scalar, volMesh>& f, 
+    const fvPatchFieldMapper& m
+)
 : fixedGradientFvPatchScalarField(b, p, f, m) {}
-zeroCurrentPotentialFlux::zeroCurrentPotentialFlux(const zeroCurrentPotentialFlux& b) : fixedGradientFvPatchScalarField(b) {}
-zeroCurrentPotentialFlux::zeroCurrentPotentialFlux(const zeroCurrentPotentialFlux& b, const DimensionedField<scalar, volMesh>& f)
+
+zeroCurrentPotentialFlux::zeroCurrentPotentialFlux
+(
+    const zeroCurrentPotentialFlux& b
+) 
+: fixedGradientFvPatchScalarField(b) {}
+
+zeroCurrentPotentialFlux::zeroCurrentPotentialFlux
+(
+    const zeroCurrentPotentialFlux& b, 
+    const DimensionedField<scalar, volMesh>& f
+)
 : fixedGradientFvPatchScalarField(b, f) {}
+
 void zeroCurrentPotentialFlux::updateCoeffs()
 {
     if (updated()) return;

@@ -36,6 +36,7 @@ galvanostaticPotentialFlux::galvanostaticPotentialFlux
     electronStoichCoeff_(1.0)
 {
     gradient() = 0.0;
+    fvPatchField<scalar>::operator=(patchInternalField());
 }
 
 

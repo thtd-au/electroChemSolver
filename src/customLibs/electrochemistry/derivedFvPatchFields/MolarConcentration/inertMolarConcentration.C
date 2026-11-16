@@ -33,7 +33,9 @@ inertMolarConcentration::inertMolarConcentration
 )
 :
     fixedValueFvPatchScalarField(p, iF)
-{}
+{
+    fvPatchField<scalar>::operator=(patchInternalField());
+}
 
 
 inertMolarConcentration::inertMolarConcentration
