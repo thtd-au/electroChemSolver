@@ -520,6 +520,7 @@ int main(int argc, char *argv[])
         }
 
         currentMgr.writeDiagnostics();
+        currentMgr.writeElectrodeCurrent();
 
         // Optional summary of the final transport state before clipping.
         if (printCFieldsBeforeClipping)

@@ -59,6 +59,10 @@ public:
     // Optional accepted-state output; no electrode kinetics in constantCurrent.
     virtual void writeDiagnostics() {}
 
+    // Native OpenFOAM face-field output at normal controlDict write times.
+    // Uses the last accepted/currently frozen per-face electrode currents.
+    void writeElectrodeCurrent() const;
+
     const surfaceScalarField& electrodeCurrentDensity() const
     {
         return electrodeCurrentDensity_;
@@ -87,6 +91,7 @@ public:
     bool converged() const { return model_->converged(); }
     void report() const { model_->report(); }
     void writeDiagnostics() { model_->writeDiagnostics(); }
+    void writeElectrodeCurrent() const { model_->writeElectrodeCurrent(); }
 
     const surfaceScalarField& electrodeCurrentDensity() const
     {
