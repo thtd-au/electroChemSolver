@@ -218,7 +218,11 @@ reactionManager::reactionManager
     coupledRelTol_(1e-6), coupledAbsTol_(1e-12),
     coupledMaxBacktracks_(30), coupledReduction_(0.5),
     coupledSufficientDecrease_(1e-4),
-    outputLevel_(1), equilibriumDiagnostics_(false), diagnosticStepValid_(false),
+    outputLevel_(1), lastCorrectionTimeIndex_(-1),
+    lastRelaxation_(0), lastMaxDeltaLambda_(0),
+    lastResponseCalls_(0), lastResponseIterations_(0),
+    lastKrylovIterations_(0), lastKineticFallback_(false),
+    equilibriumDiagnostics_(false), diagnosticStepValid_(false),
     diagnosticBefore_(), diagnosticDeltaC_(), diagnosticResponse_(), diagnosticKineticBefore_(),
     diagnosticKineticDeltaC_(), diagnosticDeltaLambda_(), diagnosticAlpha_(), diagnosticLimiter_(),
     diagnosticTransported_(),
@@ -397,7 +401,7 @@ void reactionManager::readEquilibriumControls()
     if (eqControls.found("response") || eqControls.found("diagnostics"))
         FatalIOErrorInFunction(eqControls)
             << "Remove response and diagnostics: coupled Newton is mandatory. "
-            << "Set picardOutput minimal/picard/full/debug in controlDict."
+            << "Set picardOutput false/minimal/standard/full/debug in controlDict."
             << exit(FatalIOError);
 
     responseSolver_.add("solver", word("PBiCGStab"));
@@ -678,6 +682,9 @@ void reactionManager::resetEquilibriumSources()
     diagnosticStepValid_ = false;
     equilibriumEvaluated_ = false;
     equilibriumConverged_ = false;
+    lastCorrectionTimeIndex_ = -1;
+    lastRelaxation_ = 0;
+    lastKineticFallback_ = false;
     if (!nEquilibriumReactions()) return;
 
     // These cell arrays have no topology mapper. Never reuse stale history
@@ -700,7 +707,7 @@ void reactionManager::resetEquilibriumSources()
         if (useAccepted) lambda_[r] = lastAcceptedLambda_[r];
         else lambda_[r] = 0.0;
     }
-    if (outputLevel_ > 0)
+    if (outputLevel_ >= 2)
         Info<< "    Equilibrium initialGuess: " << equilibriumInitialGuess_
             << ", using " << (useAccepted ? "last accepted sources" : "zero sources")
             << nl;
@@ -1025,13 +1032,26 @@ void reactionManager::correctEquilibrium()
     List<scalarField> baseline(species_.size());
     bool baselineOK = true;
     scalar maxKineticDeltaC = 0.0;
+    scalar worstPrediction = GREAT;
+    label worstSpecies = -1, worstCell = -1;
     forAll(c_, i)
     {
         baseline[i] = c_[i].primitiveField() + kineticResponse[i];
         forAll(baseline[i], celli)
         {
-            baselineOK = baselineOK && std::isfinite(baseline[i][celli])
-                && baseline[i][celli] >= 0;
+            const scalar prediction = baseline[i][celli];
+            if (!std::isfinite(prediction) || prediction < 0)
+            {
+                baselineOK = false;
+                const scalar ranked = std::isfinite(prediction)
+                    ? prediction : -GREAT;
+                if (ranked < worstPrediction)
+                {
+                    worstPrediction = ranked;
+                    worstSpecies = i;
+                    worstCell = celli;
+                }
+            }
             maxKineticDeltaC = max
                 (maxKineticDeltaC, mag(kineticResponse[i][celli]));
         }
@@ -1040,8 +1060,26 @@ void reactionManager::correctEquilibrium()
     reduce(maxKineticDeltaC, maxOp<scalar>());
 
     scalar relaxationCap = equilibriumRelaxation_;
+    lastKineticFallback_ = !baselineOK;
     if (!baselineOK)
     {
+        // Identify the first globally worst invalid predicted species/cell.
+        reduce(worstPrediction, minOp<scalar>());
+        label culpritRank = worstSpecies >= 0
+            && ((!std::isfinite(baseline[worstSpecies][worstCell])
+                    && worstPrediction == -GREAT)
+                || baseline[worstSpecies][worstCell] == worstPrediction)
+            ? Pstream::myProcNo() : Pstream::nProcs();
+        reduce(culpritRank, minOp<label>());
+        label culpritSpecies = culpritRank == Pstream::myProcNo()
+            ? worstSpecies : 0;
+        label culpritCell = culpritRank == Pstream::myProcNo()
+            ? worstCell : 0;
+        reduce(culpritSpecies, sumOp<label>());
+        reduce(culpritCell, sumOp<label>());
+        scalar culpritPrediction = culpritRank == Pstream::myProcNo()
+            ? baseline[worstSpecies][worstCell] : 0.0;
+        reduce(culpritPrediction, sumOp<scalar>());
         // Do not evaluate mass-action Jacobians at a negative predicted state.
         // Retain the tested, damped equilibrium-only path on every processor.
         // This fallback is conservative damping, not a positivity guarantee.
@@ -1051,9 +1089,13 @@ void reactionManager::correctEquilibrium()
             kineticResponse[i] = 0.0;
         }
         relaxationCap = min(relaxationCap, scalar(0.5));
-        Info<< "    Equilibrium kinetic response: fallback to equilibrium-only"
-            << ", predicted baseline not non-negative/finite"
-            << ", relaxation cap=" << relaxationCap << nl;
+        if (outputLevel_ >= 1)
+            Info<< "    EQ fallback: predicted baseline for "
+                << species_[culpritSpecies] << " = " << culpritPrediction
+                << " mol/m3 at owner rank " << culpritRank
+                << " cell " << culpritCell
+                << "; equilibrium-only, relaxation cap="
+                << relaxationCap << nl;
     }
     else if (outputLevel_ >= 2)
     {
@@ -1071,6 +1113,15 @@ void reactionManager::correctEquilibrium()
         coupledNewtonDirection(baseline), baseline, kineticResponse,
         relaxationCap
     );
+    lastCorrectionTimeIndex_ = mesh_.time().timeIndex();
+    lastResponseCalls_ = responseSolveCalls_ - oldResponseCalls;
+    lastResponseIterations_ = responseLinearIterations_ - oldLinearIterations;
+    if (outputLevel_ >= 1)
+        Info<< "    Newton-Krylov=" << lastKrylovIterations_
+            << " iterations, transport responses ("
+            << responseSolver_.get<word>("solver") << ")="
+            << lastResponseCalls_ << " solves / "
+            << lastResponseIterations_ << " iterations" << nl;
     if (profilingLog_)
     {
         scalar assembly = responseAssemblySeconds_ - oldAssemblySeconds;
@@ -1255,6 +1306,7 @@ List<scalarField> reactionManager::coupledNewtonDirection
         coupledRelTol_, coupledAbsTol_, iterations, norm
     );
     const scalar initialNorm = std::sqrt(max(dot(b,b), scalar(0)));
+    lastKrylovIterations_ = iterations;
     if (outputLevel_ >= 2) Info<< "Coupled equilibrium Newton: Krylov iterations=" << iterations
         << ", initial scaled norm=" << initialNorm
         << ", final true scaled norm=" << norm
@@ -1493,10 +1545,13 @@ void reactionManager::applyTransportMatrixCorrection
             maxAbsDeltaLambda = max(maxAbsDeltaLambda, mag(direction[r][celli]));
     reduce(maxAbsDeltaLambda, maxOp<scalar>());
 
-    Info<< "    max|deltalambda|=" << maxAbsDeltaLambda << " mol/m3/s"
-        << ", relaxation=" << alpha
-        << ", applied max|alpha*deltalambda|="
-        << alpha*maxAbsDeltaLambda << " mol/m3/s" << nl;
+    lastRelaxation_ = alpha;
+    lastMaxDeltaLambda_ = alpha*maxAbsDeltaLambda;
+    if (outputLevel_ >= 2)
+        Info<< "    max|deltalambda|=" << maxAbsDeltaLambda << " mol/m3/s"
+            << ", relaxation=" << alpha
+            << ", applied max|alpha*deltalambda|="
+            << lastMaxDeltaLambda_ << " mol/m3/s" << nl;
 
     forAll(lambda_, r)
     {
@@ -1529,7 +1584,7 @@ void reactionManager::readOutputControls()
 
 void reactionManager::reportNoEquilibriumCorrection(const char* reason) const
 {
-    if (nEquilibriumReactions() && !equilibriumConverged_)
+    if (outputLevel_ >= 2 && nEquilibriumReactions() && !equilibriumConverged_)
         Info<< "    relaxation factor = not applied (" << reason << ')' << nl;
 }
 
@@ -1646,30 +1701,91 @@ void reactionManager::reportTransportDiagnostics(const label speciesI)
 
 void reactionManager::reportEquilibrium() const
 {
-    if (!nEquilibriumReactions()) return;
+    const label level = picardOutputLevel(mesh_.time().controlDict());
+    if (level < 0 || !nEquilibriumReactions()) return;
+    Info<< "  EQ: " << (equilibriumEvaluated_ && equilibriumConverged_
+        ? "PASS" : "FAIL") << nl;
     if (!equilibriumEvaluated_)
     {
-        Info<< "Equilibrium residuals: no transported state currently evaluated" << nl;
+        Info<< "    no transported equilibrium state evaluated" << nl;
         return;
     }
-
-    Info<< "    Equilibrium residuals: converged="
-        << (equilibriumConverged_ ? "yes" : "no") << nl;
     forAll(equilibriumReactionIndices_, r)
     {
         scalar maxAbs = 0, maxRel = 0;
+        bool reactionPassed = true;
         forAll(residual_[r], celli)
         {
-            maxAbs = max(maxAbs, mag(residual_[r][celli]));
-            maxRel = max(maxRel, mag(residual_[r][celli])/residualScale_[r][celli]);
+            const scalar absR = mag(residual_[r][celli]);
+            const scalar relR = absR/residualScale_[r][celli];
+            maxAbs = max(maxAbs, absR);
+            maxRel = max(maxRel, relR);
+            if (!(absR <= equilibriumAbsTol_[r]
+               || relR <= equilibriumRelTol_[r])) reactionPassed = false;
         }
         reduce(maxAbs, maxOp<scalar>());
         reduce(maxRel, maxOp<scalar>());
+        reduce(reactionPassed, andOp<bool>());
         Info<< "    " << reactions_[equilibriumReactionIndices_[r]].name
-            << ": max|F|=" << maxAbs << ", maxRel=" << maxRel
-            << ", absTol=" << equilibriumAbsTol_[r]
-            << ", relTol=" << equilibriumRelTol_[r] << nl;
+            << ": max|F|=" << maxAbs << ", maxRel=" << maxRel;
+        // The relaxation cap only matters when a correction is needed.
+        if (!reactionPassed)
+            Info<< ", relaxation cap=" << equilibriumRelaxation_;
+        Info<< nl;
+        if (level >= 2)
+            Info<< "      " << reactions_[equilibriumReactionIndices_[r]].name
+                << ": " << (reactionPassed ? "PASS" : "FAIL")
+                << ", tolerances: abs=" << equilibriumAbsTol_[r]
+                << ", rel=" << equilibriumRelTol_[r] << nl;
     }
+}
+
+void reactionManager::reportFailureReactionContributions
+(
+    const label speciesI, const label ownerRank, const label ownerCell,
+    const scalar equilibriumTotal, const scalar stepSize
+) const
+{
+    // Totals and individual sources use the same timestep-scaled mol/m3 units.
+
+    forAll(kineticReactionIndices_, k)
+    {
+        const reactionRecord& rec = reactions_[kineticReactionIndices_[k]];
+        const scalar stoich = reactionStoich(rec, speciesI);
+        if (mag(stoich) <= SMALL) continue;
+        scalar value = ownerRank == Pstream::myProcNo() && ownerCell >= 0
+            ? stepSize*stoich*kineticRates_[k][ownerCell] : scalar(0);
+        reduce(value, sumOp<scalar>());
+        Info<< "      " << rec.name << " = " << value << nl;
+    }
+    Info<< "    Equilibrium reactions (total, frozen)=" << equilibriumTotal << nl;
+    forAll(equilibriumReactionIndices_, r)
+    {
+        const reactionRecord& rec = reactions_[equilibriumReactionIndices_[r]];
+        const scalar stoich = equilibriumN_[speciesI][r];
+        if (mag(stoich) <= SMALL) continue;
+        scalar value = ownerRank == Pstream::myProcNo() && ownerCell >= 0
+            ? stepSize*stoich*lambda_[r][ownerCell] : scalar(0);
+        reduce(value, sumOp<scalar>());
+        Info<< "      " << rec.name << " = " << value << nl;
+    }
+}
+
+void reactionManager::reportCorrectionHistory() const
+{
+    if (!nEquilibriumReactions()) return;
+    if (lastCorrectionTimeIndex_ != mesh_.time().timeIndex())
+    {
+        Info<< "  Last equilibrium correction: none this timestep" << nl;
+        return;
+    }
+    Info<< "  Last equilibrium correction: relaxation=" << lastRelaxation_
+        << ", applied max|deltaLambda|=" << lastMaxDeltaLambda_
+        << " mol/m3/s, Krylov iterations=" << lastKrylovIterations_
+        << ", response solves=" << lastResponseCalls_
+        << ", response iterations=" << lastResponseIterations_;
+    if (lastKineticFallback_) Info<< ", kinetic-response fallback";
+    Info<< nl;
 }
 
 } // End namespace Foam

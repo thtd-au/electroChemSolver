@@ -154,7 +154,12 @@ class reactionManager
         const List<scalarField>& kineticResponse,
         const scalar relaxationCap
     );
-    label outputLevel_; // 0 minimal, 1 picard, 2 full, 3 debug
+    label outputLevel_; // -1 false, 0 minimal, 1 standard, 2 full, 3 debug
+    label lastCorrectionTimeIndex_;
+    scalar lastRelaxation_, lastMaxDeltaLambda_;
+    label lastResponseCalls_, lastResponseIterations_;
+    mutable label lastKrylovIterations_; // Iteration statistics updated by const response solve
+    bool lastKineticFallback_;
     bool equilibriumDiagnostics_;
     bool diagnosticStepValid_;
     List<scalarField> diagnosticBefore_;
@@ -243,9 +248,16 @@ public:
     bool equilibriumConverged() const;
     void correctEquilibrium();
     void reportEquilibrium() const;
+    // Frozen source rates are multiplied by stepSize for the failure budget.
+    void reportFailureReactionContributions
+    (
+        const label speciesI, const label ownerRank, const label ownerCell,
+        const scalar equilibriumTotal, const scalar stepSize
+    ) const;
+    void reportCorrectionHistory() const;
     bool equilibriumDiagnostics() const { return equilibriumDiagnostics_; }
     void readOutputControls();
-    label transportLogLevel() const { return outputLevel_ == 0 ? 0 : 1; }
+    label transportLogLevel() const { return outputLevel_ >= 3 ? 1 : 0; }
     void reportNoEquilibriumCorrection(const char* reason) const;
     void beginTransportDiagnostics();
     void reportTransportDiagnostics(const label speciesI);

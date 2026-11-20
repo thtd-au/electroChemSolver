@@ -35,12 +35,12 @@ currentModel::currentModel
     )
 {}
 
-void currentModel::writeElectrodeCurrent() const
+void currentModel::writeElectrodeCurrent(const bool force) const
 {
     // This is a snapshot of the stored model face currents, never a new
     // kinetic evaluation or a boundary-condition update.
     const Time& runTime = mesh_.time();
-    if (!runTime.writeTime()) return;
+    if (!force && !runTime.writeTime()) return;
 
     const dictionary& control = runTime.controlDict();
     if (!control.found("electrodeCurrent")) return;
@@ -164,13 +164,13 @@ currentManager::currentManager
     model_(currentModel::New(mesh, electroChemistry, phiE))
 {}
 
-// Emergency snapshots belong to the current-manager output path because
-// it can also export model state (BV phiS) that is not registered on the mesh.
-// No solver, boundary condition or accepted-state diagnostic is re-evaluated.
+// Emergency snapshots follow the same AUTO_WRITE policy as a normal time
+// write without accepting an unconverged state or recalculating diagnostics.
+// The last BV correction remains available via reportCorrectionHistory().
 namespace
 {
 template<class Field>
-label writeRegisteredFailureFields(const fvMesh& mesh)
+void writeRegisteredFailureFields(const fvMesh& mesh)
 {
     const HashTable<const Field*> fields(mesh.lookupClass<Field>());
     for
@@ -180,45 +180,37 @@ label writeRegisteredFailureFields(const fvMesh& mesh)
         ++iter
     )
     {
+        if (iter()->writeOpt() != IOobject::AUTO_WRITE) continue;
         if (!iter()->write())
         {
             WarningInFunction
                 << "Could not write failure field " << iter()->name() << nl;
         }
     }
-    return fields.size();
 }
 } // anonymous namespace
 
 void currentManager::writeFailureSnapshot
 (
-    const fvMesh& mesh,
-    const word& reason
+    const fvMesh& mesh
 ) const
 {
-    Info<< "Failure snapshot (" << reason << ") at time "
-        << mesh.time().timeName()
-        << ": writing registered fields, including NO_WRITE fields" << nl;
+    // Failure field output is intentionally silent; the failure report
+    // identifies the species, cell and most recent correction history.
+    // electrodeCurrent/write is an explicit write-time output (NO_WRITE),
+    // so include it only if enabled, even on a non-scheduled failure time.
+    model_->writeElectrodeCurrent(true);
 
-    // Export unregistered model state first; the registered mesh fields
-    // remain unchanged and are written without the normal output-time gate.
-    model_->writeFailureState();
-
-    label count = 0;
-    count += writeRegisteredFailureFields<volScalarField>(mesh);
-    count += writeRegisteredFailureFields<volVectorField>(mesh);
-    count += writeRegisteredFailureFields<volSphericalTensorField>(mesh);
-    count += writeRegisteredFailureFields<volSymmTensorField>(mesh);
-    count += writeRegisteredFailureFields<volTensorField>(mesh);
-    count += writeRegisteredFailureFields<surfaceScalarField>(mesh);
-    count += writeRegisteredFailureFields<surfaceVectorField>(mesh);
-    count += writeRegisteredFailureFields<surfaceSphericalTensorField>(mesh);
-    count += writeRegisteredFailureFields<surfaceSymmTensorField>(mesh);
-    count += writeRegisteredFailureFields<surfaceTensorField>(mesh);
-
-    Info<< "Failure snapshot attempted " << count
-        << " registered field writes per rank at time "
-        << mesh.time().timeName() << nl;
+    writeRegisteredFailureFields<volScalarField>(mesh);
+    writeRegisteredFailureFields<volVectorField>(mesh);
+    writeRegisteredFailureFields<volSphericalTensorField>(mesh);
+    writeRegisteredFailureFields<volSymmTensorField>(mesh);
+    writeRegisteredFailureFields<volTensorField>(mesh);
+    writeRegisteredFailureFields<surfaceScalarField>(mesh);
+    writeRegisteredFailureFields<surfaceVectorField>(mesh);
+    writeRegisteredFailureFields<surfaceSphericalTensorField>(mesh);
+    writeRegisteredFailureFields<surfaceSymmTensorField>(mesh);
+    writeRegisteredFailureFields<surfaceTensorField>(mesh);
 }
 
 } // End namespace Foam

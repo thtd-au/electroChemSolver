@@ -117,17 +117,21 @@ inline scalar referenceValue(const volScalarField& field, const label celli)
 } // namespace electroChemParallel
 
 // Shared output policy for the driver and both electrochemical managers.
+// -1: count only, 0: model residuals, 1: inner solver counts,
+// 2: corrections/residuals, 3: existing per-cell debug diagnostics.
+// The historic "picard" spelling is an alias of "standard".
 inline label picardOutputLevel(const dictionary& controls)
 {
-    const word level = controls.lookupOrDefault<word>("picardOutput", "picard");
+    const word level = controls.lookupOrDefault<word>("picardOutput", "standard");
+    if (level == "false") return -1;
     if (level == "minimal") return 0;
-    if (level == "picard") return 1;
+    if (level == "standard" || level == "picard") return 1;
     if (level == "full") return 2;
     if (level == "debug") return 3;
     FatalIOErrorInFunction(controls)
-        << "picardOutput must be minimal, picard, full, or debug"
+        << "picardOutput must be false, minimal, standard, full or debug"
         << exit(FatalIOError);
-    return 0;
+    return -1;
 }
 
 // true/false or an unparenthesized sequence of component indices.
@@ -222,6 +226,7 @@ public:
     virtual bool converged() const = 0;
     virtual void correct(const bool force = false) = 0;
     virtual void report() const = 0;
+    virtual void reportCorrectionHistory() const {}
     virtual const scalarField& chargeResidual() const = 0;
     virtual const scalarField& chargeScale() const = 0;
     virtual void refreshDiagnosticCurrent() = 0;
@@ -255,6 +260,7 @@ public:
     bool converged() const { return model_->converged(); }
     void correct(const bool force = false) { model_->correct(force); }
     void report() const { model_->report(); }
+    void reportCorrectionHistory() const { model_->reportCorrectionHistory(); }
     const scalarField& chargeResidual() const { return model_->chargeResidual(); }
     const scalarField& chargeScale() const { return model_->chargeScale(); }
     void refreshDiagnosticCurrent() { model_->refreshDiagnosticCurrent(); }

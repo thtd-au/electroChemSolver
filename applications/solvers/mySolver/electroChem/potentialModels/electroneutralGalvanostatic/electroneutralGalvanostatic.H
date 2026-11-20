@@ -36,6 +36,9 @@ class electroneutralGalvanostatic : public potentialModel
     autoPtr<volScalarField> deltaPhiCorrection_;
     bool hasFixedPotentialCorrection_;
     bool profilingLog_;
+    label lastCorrectionTimeIndex_;
+    scalar lastMaxDeltaPhi_;
+    label lastLinearIterations_;
 
     void updateCurrentFields(const bool includeVectorDiagnostic = false);
     void selectReferenceCell();
@@ -61,6 +64,7 @@ public:
     virtual bool converged() const;
     virtual void correct(const bool force = false);
     virtual void report() const;
+    virtual void reportCorrectionHistory() const;
     virtual const scalarField& chargeResidual() const { return chargeResidual_; }
     virtual const scalarField& chargeScale() const { return chargeScale_; }
     virtual void refreshDiagnosticCurrent() { updateCurrentFields(true); }

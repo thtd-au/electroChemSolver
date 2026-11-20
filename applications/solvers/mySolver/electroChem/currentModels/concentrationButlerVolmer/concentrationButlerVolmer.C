@@ -110,7 +110,10 @@ concentrationButlerVolmer::concentrationButlerVolmer
     potentialDiagonal_(electrodeNames_.size()), potentialSlope_(electrodeNames_.size()),
     potentialRhs_(electrodeNames_.size()), potentialAnchor_(electrodeNames_.size()),
     potentialDcDj_(electrodeNames_.size()), potentialResponseStatus_(0),
-    potentialSolveIterations_(0), potentialCurrentDefect_(0), potentialRowResidual_(0), potentialStepScale_(1),
+    potentialSolveIterations_(0), potentialSolveCalls_(0),
+    potentialResponseSolver_("none"),
+    potentialInitialResiduals_(2, 0), potentialFinalResiduals_(2, 0),
+    potentialCurrentDefect_(0), potentialRowResidual_(0), potentialStepScale_(1),
     predictedPotentialMax_(electrodeNames_.size(),0)
 {
     if (responseMethod_ != "none" && responseMethod_ != "boundaryTaylor"
@@ -421,6 +424,8 @@ void concentrationButlerVolmer::adjustCurrentCandidates
     const label oldStatus=potentialResponseStatus_;
     potentialResponseStatus_=0;
     potentialSolveIterations_=0;
+    potentialSolveCalls_=0;
+    potentialResponseSolver_="none";
     potentialCurrentDefect_=0;
     potentialRowResidual_=0;
     potentialStepScale_=1;
@@ -531,7 +536,11 @@ void concentrationButlerVolmer::adjustCurrentCandidates
     controls.set("relTol",scalar(0));
     controls.set("tolerance",min(controls.get<scalar>("tolerance"),scalar(1e-12)));
     controls.set("minIter",label(1));
+    potentialResponseSolver_=controls.get<word>("solver");
     const auto perf0=eqn0.solve(controls);
+    potentialInitialResiduals_[0]=perf0.initialResidual();
+    potentialFinalResiduals_[0]=perf0.finalResidual();
+    ++potentialSolveCalls_;
     potentialSolveIterations_+=perf0.nIterations();
     bool solveOK=perf0.converged();
     reduce(solveOK,andOp<bool>());
@@ -540,6 +549,9 @@ void concentrationButlerVolmer::adjustCurrentCandidates
     response0.correctBoundaryConditions();
     fvScalarMatrix eqn1(fvm::laplacian(conductivity,response1));
     const auto perf1=eqn1.solve(controls);
+    potentialInitialResiduals_[1]=perf1.initialResidual();
+    potentialFinalResiduals_[1]=perf1.finalResidual();
+    ++potentialSolveCalls_;
     potentialSolveIterations_+=perf1.nIterations();
     solveOK=perf1.converged();
     reduce(solveOK,andOp<bool>());
@@ -652,17 +664,28 @@ void concentrationButlerVolmer::adjustCurrentCandidates
 void concentrationButlerVolmer::report() const
 {
     ButlerVolmer::report();
-    if (picardOutputLevel(mesh_.time().controlDict()) == 0) return;
-    if (!evaluated_ || converged_ || responseMethod_=="none") return;
+    const label level = picardOutputLevel(mesh_.time().controlDict());
+    if (level < 1 || !evaluated_ || responseMethod_=="none") return;
     if (responseMethod_=="boundaryPotential")
     {
-        Info<< "    Potential response: "
-            << (potentialResponseStatus_==1 ? "active" : potentialResponseStatus_==2 ? "fallback to boundaryTaylor" : "startup")
-            << ", linear iterations=" << potentialSolveIterations_;
-        if (potentialResponseStatus_==1)
+        Info<< "    potential response: "
+            << (potentialResponseStatus_==1 ? "active"
+              : potentialResponseStatus_==2 ? "fallback to boundaryTaylor"
+              : "startup");
+        if (potentialSolveCalls_ > 0)
+            Info<< ", " << potentialSolveCalls_ << ' ' << potentialResponseSolver_
+                << " linear solves, " << potentialSolveIterations_
+                << " total iterations";
+        if (level >= 2)
+            for (label si=0; si<potentialSolveCalls_; ++si)
+                Info<< ", solve" << si << " initial="
+                    << potentialInitialResiduals_[si]
+                    << " final=" << potentialFinalResiduals_[si];
+        if (level >= 2 && potentialResponseStatus_==1)
         {
             scalar predicted=0;
-            forAll(predictedPotentialMax_,e) predicted=max(predicted,predictedPotentialMax_[e]);
+            forAll(predictedPotentialMax_, e)
+                predicted=max(predicted,predictedPotentialMax_[e]);
             Info<< ", stepScale=" << potentialStepScale_
                 << ", max|deltaPhiE_predicted|=" << predicted << " V"
                 << ", max Robin residual=" << potentialRowResidual_ << " A/m2"
@@ -671,12 +694,16 @@ void concentrationButlerVolmer::report() const
         Info<< nl;
         if (potentialResponseStatus_==1) return;
     }
-    Info<< "    Concentration response:";
+    // Fallback status is visible in standard, even if the outer BV test passes.
+    Info<< "    concentration response:";
     forAll(electrodeNames_,e)
     {
         Info<< " " << electrodeNames_[e] << '=';
         if (responseStatus_[e]==1)
-            Info<< "boundaryTaylor (stepScale=" << responseStepScale_[e] << ')';
+        {
+            Info<< "boundaryTaylor";
+            if (level>=2) Info<< "(scale=" << responseStepScale_[e] << ')';
+        }
         else Info<< (responseStatus_[e]==2 ? "frozen-state fallback" : "startup/identity");
     }
     Info<< nl;

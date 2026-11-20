@@ -256,6 +256,7 @@ ButlerVolmer::ButlerVolmer
     actualCurrent_(electrodeNames_.size(), 0),
     bvResidual_(electrodeNames_.size(), 0),
     boundaryResidual_(electrodeNames_.size(), 0),
+    electrodePassed_(electrodeNames_.size(), false),
     rootIterations_(electrodeNames_.size(), 0),
     currentChange_(electrodeNames_.size(), 0),
     appliedCurrentChange_(electrodeNames_.size(), 0),
@@ -608,6 +609,7 @@ void ButlerVolmer::evaluateConstraint()
         logConcentrationFactors(e, logCa, logCc);
         bvResidual_[e] = 0;
         boundaryResidual_[e] = 0;
+        electrodePassed_[e] = true;
         scalar total = 0;
         try
         {
@@ -628,7 +630,7 @@ void ButlerVolmer::evaluateConstraint()
                     !std::isfinite(bvError) || !std::isfinite(boundaryError)
                  || bvError > currentTolerance(jn[f])
                  || boundaryError > currentTolerance(jn[f])
-                ) converged_ = false;
+                ) electrodePassed_[e] = false;
                 bvResidual_[e] = max(bvResidual_[e],bvError);
                 boundaryResidual_[e] = max(boundaryResidual_[e],boundaryError);
                 total -= jn[f]*areas[f]; // anodic-positive integrated BV current
@@ -645,7 +647,9 @@ void ButlerVolmer::evaluateConstraint()
         actualCurrent_[e] = total;
         const scalar integratedTolerance = max(absTol_*area_[e],relTol_*mag(targetCurrent_[e]));
         if (!std::isfinite(total) || mag(total-targetCurrent_[e]) > integratedTolerance)
-            converged_ = false;
+            electrodePassed_[e] = false;
+        reduce(electrodePassed_[e], andOp<bool>());
+        converged_ = converged_ && electrodePassed_[e];
     }
     reduce(converged_,andOp<bool>());
     evaluated_ = true;
@@ -660,82 +664,53 @@ bool ButlerVolmer::converged() const
 
 void ButlerVolmer::report() const
 {
-    if (picardOutputLevel(mesh_.time().controlDict()) == 0)
-    {
-        Info<< "    " << type() << ": converged="
-            << (evaluated_ && converged_ ? "yes" : "no") << nl;
-        if (!evaluated_)
-        {
-            Info<< "    Current state has not been evaluated" << nl;
-            return;
-        }
-        forAll(electrodeNames_,e)
-        {
-            Info<< "    " << electrodeNames_[e]
-                << ": max|BV residual|=" << bvResidual_[e]
-                << " A/m2, max|ionic boundary residual|="
-                << boundaryResidual_[e] << " A/m2" << nl;
-            if (!converged_)
-            {
-                Info<< "    |deltaPhiS|=" << metalPotentialChange_[e]
-                    << " V, relaxation=" << activeRelaxation_
-                    << ", root iterations=" << rootIterations_[e] << nl;
-            }
-        }
-        return;
-    }
-    Info<< "    " << type() << ": converged=" << (evaluated_ && converged_ ? "yes" : "no")
-        << ", absTol=" << absTol_ << " A/m2, relTol=" << relTol_ << nl;
+    const label level = picardOutputLevel(mesh_.time().controlDict());
+    if (level < 0) return;
+    Info<< "  BV: " << (evaluated_ && converged_ ? "PASS" : "FAIL") << nl;
     if (!evaluated_)
     {
-        Info<< "    Current state has not been evaluated" << nl;
+        Info<< "    state has not been evaluated" << nl;
         return;
     }
-    forAll(electrodeNames_,e)
-    {
-        Info<< "    " << electrodeNames_[e] << ": max|BV residual|=" << bvResidual_[e]
-            << " A/m2, max|ionic boundary residual|=" << boundaryResidual_[e]
-            << " A/m2, |I-Itarget|=" << mag(actualCurrent_[e]-targetCurrent_[e]) << " A" << nl;
-    }
-    if (converged_) return;
-    // The BV update precedes transport; these corrections produced the state
-    // just tested. They are not a forecast of the next Picard correction.
-    Info<< "    Applied BV update: relaxation=" << activeRelaxation_
-        << " (" << relaxationMethod_ << ")" << nl;
-    forAll(electrodeNames_,e)
-    {
-        Info<< "    " << electrodeNames_[e] << ": max|deltaJn|=" << currentChange_[e]
-            << " A/m2, applied max|deltaJn|=" << appliedCurrentChange_[e]
-            << " A/m2, |deltaPhiS|=" << metalPotentialChange_[e]
-            << " V, root iterations=" << rootIterations_[e] << nl;
-    }
-}
-
-void ButlerVolmer::writeFailureState() const
-{
-    // Unlike writeDiagnostics(), this is safe for an unconverged Picard state:
-    // it exports only the frozen metal-potential values already held by BV.
-    if (!initialized_) return;
-    surfaceScalarField failurePhiS
-    (
-        IOobject("failure_phiS", mesh_.time().timeName(), mesh_,
-            IOobject::NO_READ, IOobject::NO_WRITE, false),
-        mesh_, dimensionedScalar("zero", phiE_.dimensions(), 0.0)
-    );
     forAll(electrodeNames_, e)
     {
-        fvsPatchScalarField& patch =
-            failurePhiS.boundaryFieldRef()[patchIDs_[e]];
-        forAll(patch, facei) patch[facei] = phiS_[e];
+        Info<< "    " << electrodeNames_[e]
+            << " residual=" << bvResidual_[e] << " A/m2"
+            << ", ionic residual=" << boundaryResidual_[e] << " A/m2"
+            << ", |I-Itarget|=" << mag(actualCurrent_[e]-targetCurrent_[e])
+            << " A";
+        // Nonlinear root work is included in standard, but not minimal.
+        if (level >= 1) Info<< ", rootIter=" << rootIterations_[e];
+        Info<< nl;
+        if (level >= 2)
+            Info<< "      " << electrodeNames_[e] << ": "
+                << (electrodePassed_[e] ? "PASS" : "FAIL")
+                << ", |deltaPhiS|=" << metalPotentialChange_[e] << " V"
+                << ", max|deltaJn|=" << currentChange_[e] << " A/m2"
+                << ", applied max|deltaJn|=" << appliedCurrentChange_[e]
+                << " A/m2" << nl;
     }
-    failurePhiS.write();
-    if (Pstream::master())
+    // Model-level relaxation is common to both electrodes; report it once.
+    if (!converged_)
     {
-        Info<< "Failure electrode metal potentials [V]:";
-        forAll(electrodeNames_, e)
-            Info<< " " << electrodeNames_[e] << "=" << phiS_[e];
+        Info<< "    applied relaxation=" << activeRelaxation_;
+        if (level >= 2) Info<< " (" << relaxationMethod_ << ")";
         Info<< nl;
     }
+    if (level >= 2)
+        Info<< "    BV tolerances: abs=" << absTol_ << " A/m2, rel="
+            << relTol_ << nl;
+}
+
+void ButlerVolmer::reportCorrectionHistory() const
+{
+    if (!initialized_) return;
+    Info<< "  Last BV update: relaxation=" << activeRelaxation_;
+    forAll(electrodeNames_, e)
+        Info<< ", " << electrodeNames_[e]
+            << " |deltaPhiS|=" << metalPotentialChange_[e]
+            << " V, rootIter=" << rootIterations_[e];
+    Info<< nl;
 }
 
 void ButlerVolmer::writeDiagnostics()

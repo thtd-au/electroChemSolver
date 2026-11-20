@@ -21,7 +21,9 @@ class concentrationButlerVolmer : public ButlerVolmer
 
     List<scalarField> potentialDiagonal_, potentialSlope_, potentialRhs_;
     List<List<scalarField>> potentialAnchor_, potentialDcDj_;
-    label potentialResponseStatus_, potentialSolveIterations_;
+    label potentialResponseStatus_, potentialSolveIterations_, potentialSolveCalls_;
+    word potentialResponseSolver_;
+    scalarList potentialInitialResiduals_, potentialFinalResiduals_;
     scalar potentialCurrentDefect_, potentialRowResidual_, potentialStepScale_;
     scalarList predictedPotentialMax_;
 

@@ -75,7 +75,9 @@ electroneutralGalvanostatic::electroneutralGalvanostatic
         const word mode = mesh.time().controlDict()
             .optionalSubDict("profiling").getOrDefault<word>("log", "false");
         return mode == "full" || mode == "true";
-    }())
+    }()),
+    lastCorrectionTimeIndex_(-1), lastMaxDeltaPhi_(0),
+    lastLinearIterations_(0)
 {
     if (minConductivity_ <= 0.0)
     {
@@ -429,22 +431,24 @@ void electroneutralGalvanostatic::correct(const bool force)
     const auto tSolve = tick();
     const auto potentialPerformance = deltaEqn.solve(solverControls);
     timings[5] = secs(tSolve);
+    lastCorrectionTimeIndex_ = mesh_.time().timeIndex();
+    lastLinearIterations_ = potentialPerformance.nIterations();
+    const scalar maxAbsDeltaPhi = gMax(mag(deltaPhi.primitiveField()));
+    lastMaxDeltaPhi_ = relaxation_*maxAbsDeltaPhi;
     if (outputLevel >= 1)
     {
-        Info<< solverControls.get<word>("solver")
-            << ":  Solving for " << deltaPhi.name()
-            << ", Initial residual = " << potentialPerformance.initialResidual()
-            << ", Final residual = " << potentialPerformance.finalResidual()
-            << ", No Iterations " << potentialPerformance.nIterations() << nl;
+        Info<< "    potential solve " << solverControls.get<word>("solver")
+            << ": " << potentialPerformance.nIterations() << " iterations";
+        if (outputLevel >= 2)
+            Info<< ", initial=" << potentialPerformance.initialResidual()
+                << ", final=" << potentialPerformance.finalResidual()
+                << ", converged=" << potentialPerformance.converged();
+        Info<< nl;
     }
-
-    const scalar maxAbsDeltaPhi = gMax(mag(deltaPhi.primitiveField()));
-    Info<< "    max|deltaPhiE|="
-        << maxAbsDeltaPhi << " V"
-        << ", relaxation=" << relaxation_
-        << ", applied max|alpha*deltaPhiE|="
-        << relaxation_*maxAbsDeltaPhi << " V"
-        << nl;
+    if (outputLevel >= 2)
+        Info<< "    max|deltaPhiE|=" << maxAbsDeltaPhi << " V"
+            << ", relaxation=" << relaxation_
+            << ", applied=" << lastMaxDeltaPhi_ << " V" << nl;
 
     const auto tUpdate = tick();
     phiE_.primitiveFieldRef() += relaxation_*deltaPhi.primitiveField();
@@ -479,21 +483,35 @@ void electroneutralGalvanostatic::correct(const bool force)
 
 void electroneutralGalvanostatic::report() const
 {
-    scalar maxAbs = 0.0;
-    scalar maxRel = 0.0;
+    const label level = picardOutputLevel(mesh_.time().controlDict());
+    if (level < 0) return;
+    scalar maxAbs = 0.0, maxRel = 0.0;
     forAll(chargeResidual_, celli)
     {
         maxAbs = max(maxAbs, mag(chargeResidual_[celli]));
         maxRel = max(maxRel,
             mag(chargeResidual_[celli])/chargeScale_[celli]);
-
     }
     reduce(maxAbs, maxOp<scalar>());
     reduce(maxRel, maxOp<scalar>());
-    Info<< "    Electroneutrality: converged="
-        << (evaluated_ && converged_ ? "yes" : "no") << nl
-        << "    max|E|=" << maxAbs << " mol/m3, max relative=" << maxRel
-        << ", absTol=" << absTol_ << ", relTol=" << relTol_ << nl;
+    Info<< "  EN: " << (evaluated_ && converged_ ? "PASS" : "FAIL") << nl
+        << "    max|E|=" << maxAbs << " mol/m3, maxRel=" << maxRel;
+    if (!converged_) Info<< ", configured relaxation=" << relaxation_;
+    Info<< nl;
+    if (level >= 2)
+        Info<< "    tolerances: abs=" << absTol_ << ", rel=" << relTol_ << nl;
+}
+
+void electroneutralGalvanostatic::reportCorrectionHistory() const
+{
+    if (lastCorrectionTimeIndex_ != mesh_.time().timeIndex())
+    {
+        Info<< "  Last potential correction: none this timestep" << nl;
+        return;
+    }
+    Info<< "  Last potential correction: relaxation=" << relaxation_
+        << ", applied max|deltaPhiE|=" << lastMaxDeltaPhi_
+        << " V, linear iterations=" << lastLinearIterations_ << nl;
 }
 
 } // End namespace Foam

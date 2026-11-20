@@ -5,6 +5,7 @@
 #include "scalarList.H"
 #include "labelList.H"
 #include "scalarField.H"
+#include "boolList.H"
 
 namespace Foam
 {
@@ -23,6 +24,7 @@ protected:
     scalarList nuE_, i0_, alphaA_, alphaC_, Ebase_, phiS_;
     scalarList targetCurrent_, area_, actualCurrent_;
     scalarList bvResidual_, boundaryResidual_;
+    boolList electrodePassed_;
     labelList rootIterations_;
     // Reporting only: proposed redistribution and applied changes for the
     // current transported-and-tested state.
@@ -83,7 +85,7 @@ public:
     virtual bool converged() const;
     virtual void report() const;
     virtual void writeDiagnostics();
-    virtual void writeFailureState() const;
+    virtual void reportCorrectionHistory() const;
 };
 
 } // namespace Foam

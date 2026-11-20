@@ -258,6 +258,8 @@ int main(int argc, char *argv[])
         label electroneutralityLastFailed = 0;
         label equilibriumLastFailed = 0;
         label currentLastFailed = 0;
+        bool lastCurrentOK = false, lastEquilibriumOK = false;
+        bool lastElectroneutralityOK = false;
 
         for (label picardI = 0; picardI < maxPicardIter; ++picardI)
         {
@@ -279,8 +281,9 @@ int main(int argc, char *argv[])
             };
 
 
-            Info<< "Picard state " << testedPicardStates
-                << '/' << maxPicardIter << nl;
+            if (picardOutputLevel(runTime.controlDict()) >= 0)
+                Info<< "Picard state " << testedPicardStates
+                    << '/' << maxPicardIter << nl;
 
             // Solve electrode metal potentials at frozen phiE, then freeze
             // the shared face currents for the complete species sweep.
@@ -321,6 +324,8 @@ int main(int argc, char *argv[])
 
                 // cEqn also supplies S_i = V/aP_i to reactionMgr. Current,
                 // potential and kinetic rates stay frozen across retries.
+                if (picardOutputLevel(runTime.controlDict()) >= 1)
+                    Info<< "  Transport:" << nl;
                 const auto profileTransportStart = profileNow();
                 #include "cEqn.H"
                 profileRecord(2, profileTransportStart);
@@ -356,6 +361,9 @@ int main(int argc, char *argv[])
             const bool currentOK = currentMgr.converged();
             const bool equilibriumOK = reactionMgr.equilibriumConverged();
             const bool electroneutralityOK = potentialMgr.converged();
+            lastCurrentOK = currentOK;
+            lastEquilibriumOK = equilibriumOK;
+            lastElectroneutralityOK = electroneutralityOK;
             if (!electroneutralityOK) electroneutralityLastFailed = testedPicardStates;
             if (!equilibriumOK) equilibriumLastFailed = testedPicardStates;
             if (!currentOK) currentLastFailed = testedPicardStates;
@@ -432,7 +440,16 @@ int main(int argc, char *argv[])
 
         if (!electroChemConverged)
         {
-            currentMgr.writeFailureSnapshot(mesh, "picardNotConverged");
+            Info<< "Picard: FAILED in " << testedPicardStates
+                << " iterations at time " << runTime.timeName() << nl
+                << "  BV=" << (lastCurrentOK ? "PASS" : "FAIL")
+                << ", EN=" << (lastElectroneutralityOK ? "PASS" : "FAIL")
+                << ", EQ=" << (lastEquilibriumOK ? "PASS" : "FAIL") << nl;
+            Info<< "Last Picard correction history:" << nl;
+            currentMgr.reportCorrectionHistory();
+            potentialMgr.reportCorrectionHistory();
+            reactionMgr.reportCorrectionHistory();
+            currentMgr.writeFailureSnapshot(mesh);
             Info<< nl
                 << "Final electrochemical constraint state after "
                 << testedPicardStates << " transported states:" << nl;
@@ -448,6 +465,9 @@ int main(int argc, char *argv[])
                 << exit(FatalError);
         }
 
+        if (picardOutputLevel(runTime.controlDict()) < 0)
+            Info<< "Picard: converged in " << testedPicardStates
+                << " iterations" << nl;
         ++picardTimeSteps;
         picardMaxUsed = max(picardMaxUsed, testedPicardStates);
         picardTotalUsed += testedPicardStates;

@@ -84,6 +84,9 @@ forAll(c, i)
     tmp<volScalarField> tMigrationSource(fvc::div(migrationFlux));
     const scalarField cBeforeSolve(ci.primitiveField());
 
+    // Retain the options matrix from this assembly for failure-only accounting.
+    // It is evaluated exactly once, as in the original equation.
+    tmp<fvScalarMatrix> tOptions(fvOptions(ci));
     fvScalarMatrix ciEqn
     (
         fvm::ddt(ci)
@@ -92,7 +95,7 @@ forAll(c, i)
         fvm::laplacian(Di, ci)
       + tMigrationSource()
       + tReactionSource()
-      + fvOptions(ci)
+      + tOptions()
     );
 
     ciEqn.relax();
@@ -104,6 +107,20 @@ forAll(c, i)
     dictionary transportControls(ciEqn.solverDict(ci.name()));
     transportControls.set("log", reactionMgr.transportLogLevel());
     const auto transportPerformance = ciEqn.solve(transportControls);
+    const label picardLevel = picardOutputLevel(runTime.controlDict());
+    if (picardLevel >= 1)
+    {
+        // The equation solver's own logging is suppressed in favour of a
+        // consistently formatted line for every transported species.
+        Info<< "    " << species[i] << ' '
+            << transportControls.get<word>("solver")
+            << ": Initial residual = " << transportPerformance.initialResidual()
+            << ", Final residual = " << transportPerformance.finalResidual()
+            << ", No Iterations " << transportPerformance.nIterations();
+        if (picardLevel >= 2)
+            Info<< ", converged=" << transportPerformance.converged();
+        Info<< nl;
+    }
     if (reactionMgr.equilibriumDiagnostics())
     {
         Pout<< "EQDIAG linearSolve species=" << species[i]
@@ -126,7 +143,7 @@ forAll(c, i)
         cPreMax[i] = gMax(ci.primitiveField());
     }
 
-    const scalar minCi = gMin(c[i]);
+    const scalar minCi = gMin(ci.primitiveField());
 
     if (minCi < -negativeConcentrationTolerance)
     {
@@ -137,51 +154,24 @@ forAll(c, i)
             transportGuessRejected = true;
             break; // Caller restores all species and reduces the lambda guess.
         }
-        // Diagnose the first rejected species without modifying any field.
-        // V/aP diagonal scaling is a useful *local estimate*, not an exact
-        // decomposition: advection, diffusion, boundary coupling, fvOptions
-        // and off-diagonal effects all enter the remainder.
-        volScalarField deltaKinetic
-        (
-            IOobject("failure_dC_kinetic_" + species[i], runTime.timeName(),
-                mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
-            mesh, dimensionedScalar("zero", ci.dimensions(), 0.0)
-        );
-        volScalarField deltaEquilibrium
-        (
-            IOobject("failure_dC_equilibrium_" + species[i], runTime.timeName(),
-                mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
-            mesh, dimensionedScalar("zero", ci.dimensions(), 0.0)
-        );
-        volScalarField deltaMigration
-        (
-            IOobject("failure_dC_migration_" + species[i], runTime.timeName(),
-                mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
-            mesh, dimensionedScalar("zero", ci.dimensions(), 0.0)
-        );
-        volScalarField deltaRemainder
-        (
-            IOobject("failure_dC_remainder_" + species[i], runTime.timeName(),
-                mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
-            mesh, dimensionedScalar("zero", ci.dimensions(), 0.0)
-        );
-        const scalarField& migr = tMigrationSource().primitiveField();
-        const scalarField& diag = ciEqn.diag();
-        forAll(ci.primitiveField(), celli)
-        {
-            const scalar response = std::isfinite(diag[celli])
-                && mag(diag[celli]) > VSMALL
-                ? mesh.V()[celli]/diag[celli] : scalar(0);
-            deltaKinetic[celli] = response*RcKinetic[i][celli];
-            deltaEquilibrium[celli] = response*RcEquilibrium[i][celli];
-            deltaMigration[celli] = response*migr[celli];
-            deltaRemainder[celli] = ci[celli] - cBeforeSolve[celli]
-                - deltaKinetic[celli] - deltaEquilibrium[celli]
-                - deltaMigration[celli];
-        }
+        // Preserve the failure state before doing any additional operator
+        // evaluation; a diagnostic failure must not prevent the snapshot.
+        // Only normal AUTO_WRITE fields are emitted.
+        currentMgr.writeFailureSnapshot(mesh);
 
-        // Collective owner selection: output one diagnostic for the actual
-        // global minimum, not unrelated per-processor cell minima.
+        // This is a post-solve, signed finite-volume operator budget evaluated
+        // at the failed concentration. Source terms are those frozen for the
+        // failed solve; reaction rates are NOT recomputed from negative ci.
+        // Equation relaxation, fvOptions constraints and solver errors can
+        // appear in numerical closure. This is NOT a causal decomposition of
+        // the change between Picard iterates.
+        tmp<volScalarField> tTransient = fvc::ddt(ci);
+        tmp<volScalarField> tAdvection = fvc::div(phi, ci);
+        tmp<volScalarField> tDiffusion = fvc::laplacian(Di, ci);
+        const fvScalarMatrix& optionsMatrix = tOptions();
+
+        // Globally unique owner of the internal-cell minimum. Other ranks
+        // contribute zeros but participate in exactly the same reductions.
         label ownerRank = Pstream::nProcs();
         label ownerCell = -1;
         forAll(ci.primitiveField(), celli)
@@ -194,46 +184,108 @@ forAll(c, i)
             }
         }
         reduce(ownerRank, minOp<label>());
-        scalar before = 0.0, kinetic = 0.0, equilibrium = 0.0;
-        scalar migration = 0.0, remainder = 0.0;
-        if (ownerRank == Pstream::myProcNo() && ownerCell >= 0)
+        if (ownerRank == Pstream::nProcs())
+            FatalErrorInFunction
+                << "Could not locate global internal minimum for "
+                << species[i] << exit(FatalError);
+
+        scalar before = 0, oldTimeC = 0, after = 0;
+        scalar transient = 0, advection = 0, diffusion = 0;
+        scalar migration = 0, kinetic = 0, equilibrium = 0;
+        scalar optionSource = 0, numericalClosure = 0;
+        vector cellCentre(vector::zero);
+        label globalCell = 0;
+        bool optionOffDiagonal = false;
+        if (ownerRank == Pstream::myProcNo())
         {
-            before = cBeforeSolve[ownerCell];
-            kinetic = deltaKinetic[ownerCell];
-            equilibrium = deltaEquilibrium[ownerCell];
-            migration = deltaMigration[ownerCell];
-            remainder = deltaRemainder[ownerCell];
+            const label celli = ownerCell;
+            before = cBeforeSolve[celli];
+            oldTimeC = ci.oldTime()[celli];
+            after = ci[celli];
+            cellCentre = mesh.C()[celli];
+            globalCell = celli;
+            transient = tTransient()[celli];
+            advection = -tAdvection()[celli];
+            diffusion = tDiffusion()[celli];
+            migration = tMigrationSource()[celli];
+            kinetic = RcKinetic[i][celli];
+            equilibrium = RcEquilibrium[i][celli];
+            // Matrix source and diagonal have volume-integrated units.
+            // Report the local net source contribution; if an fvOption
+            // introduces neighbour coefficients, label this as approximate.
+            const scalar V = mesh.V()[celli];
+            if (optionsMatrix.source().size() == mesh.nCells())
+                optionSource += optionsMatrix.source()[celli]/V;
+            // An inactive fvOptions set can return a matrix with no
+            // allocated diagonal.  Calling diag() in that case raises
+            // OpenFOAM's `diagPtr_ unallocated` fatal error *during the
+            // failure diagnosis*, masking the original concentration error.
+            if
+            (
+                optionsMatrix.hasDiag()
+             && optionsMatrix.diag().size() == mesh.nCells()
+            )
+                optionSource -= optionsMatrix.diag()[celli]*ci[celli]/V;
+            optionOffDiagonal =
+                optionsMatrix.hasUpper() || optionsMatrix.hasLower();
+            numericalClosure = transient -
+                (advection + diffusion + migration + kinetic
+               + equilibrium + optionSource);
         }
         reduce(before, sumOp<scalar>());
+        reduce(oldTimeC, sumOp<scalar>());
+        reduce(after, sumOp<scalar>());
+        reduce(cellCentre, sumOp<vector>());
+        reduce(globalCell, sumOp<label>());
+        reduce(transient, sumOp<scalar>());
+        reduce(advection, sumOp<scalar>());
+        reduce(diffusion, sumOp<scalar>());
+        reduce(migration, sumOp<scalar>());
         reduce(kinetic, sumOp<scalar>());
         reduce(equilibrium, sumOp<scalar>());
-        reduce(migration, sumOp<scalar>());
-        reduce(remainder, sumOp<scalar>());
-        const scalar strongest = min(min(kinetic, equilibrium), migration);
-        const word suspected = strongest >= 0 ? word("noNegativeExplicitTerm")
-            : kinetic <= equilibrium && kinetic <= migration
-            ? word("kinetics") : equilibrium <= migration
-            ? word("equilibrium") : word("migration");
-        Info<< "Negative-overshoot diagnosis for " << species[i]
-            << " at time " << runTime.timeName() << nl
-            << "    global min(c)=" << minCi << " mol/m3"
+        reduce(optionSource, sumOp<scalar>());
+        reduce(numericalClosure, sumOp<scalar>());
+        reduce(optionOffDiagonal, orOp<bool>());
+
+        // Convert every signed operator rate to a per-timestep concentration
+        // contribution. The diagnostic remains a post-solve discrete balance,
+        // not a source-by-source attribution of the Picard sweep change.
+        const scalar stepSize = runTime.deltaTValue();
+        Info<< nl
+            << "  failing species: " << species[i] << nl
+            << "  time=" << runTime.timeName()
+            << " s, Picard=" << testedPicardStates
             << ", owner rank=" << ownerRank << nl
-            << "    c before this species solve=" << before << " mol/m3" << nl
-            << "    local diagonal-scaled contributions [mol/m3]:"
-            << " kinetic=" << kinetic << ", equilibrium=" << equilibrium
-            << ", migration=" << migration
-            << ", remainder=" << remainder << nl
-            << "    strongest negative explicit term: " << suspected << nl
-            << "    Approximate decomposition only (V/aP); remainder includes"
-            << " advection, diffusion, off-diagonals, BCs and fvOptions." << nl;
-        // These four extra volume fields allow spatial inspection in ParaView.
-        deltaKinetic.write();
-        deltaEquilibrium.write();
-        deltaMigration.write();
-        deltaRemainder.write();
-        // Write every available registered field, including NO_WRITE fields.
-        // On this path other species may still be from the previous sweep.
-        currentMgr.writeFailureSnapshot(mesh, "negativeConcentration");
+            << "  owner local cell=" << globalCell
+            << ", centre=" << cellCentre << nl
+            << "  Concentrations [mol/m3]:" << nl
+            << "    old physical time=" << oldTimeC << nl
+            << "    before species solve=" << before << nl
+            << "    after species solve=" << after << nl
+            << "    delta physical time=" << after-oldTimeC << nl
+            << "    delta Picard sweep=" << after-before << nl
+            << "    negative tolerance=" << negativeConcentrationTolerance << nl
+            << "  Discrete operator balance [mol/m3]:" << nl
+            << "    Transient (LHS)=" << transient*stepSize << nl
+            << "    Advection (-div)=" << advection*stepSize << nl
+            << "    Diffusion (+laplacian)=" << diffusion*stepSize << nl
+            << "    Migration (frozen)=" << migration*stepSize << nl
+            << "    Kinetic reactions (total, frozen)=" << kinetic*stepSize << nl;
+        reactionMgr.reportFailureReactionContributions
+        (
+            i, ownerRank, ownerCell, equilibrium*stepSize, stepSize
+        );
+        Info<< "    fvOptions (assembled local estimate)="
+            << optionSource*stepSize << nl
+            << "    Numerical closure (LHS - RHS)="
+            << numericalClosure*stepSize << nl;
+        if (optionOffDiagonal)
+            Info<< "    NOTE: fvOptions has off-diagonal entries; local"
+                << " option estimate is incomplete." << nl;
+        Info<< "  Last Picard corrections (applied before this sweep):" << nl;
+        currentMgr.reportCorrectionHistory();
+        potentialMgr.reportCorrectionHistory();
+        reactionMgr.reportCorrectionHistory();
 
         FatalErrorInFunction
             << "Negative concentration after transport for "
