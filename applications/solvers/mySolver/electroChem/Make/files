@@ -1,8 +1,7 @@
 electroChem.C
 
 reactionModels/reactionManager/reactionManager.C
-reactionModels/multiplicativeMonod/multiplicativeMonod.C
-reactionModels/semiImplicitMonod/semiImplicitMonod.C
+reactionModels/microbialMonod/microbialMonod.C
 reactionModels/reversibleKineticReaction/reversibleKineticReaction.C
 reactionModels/fastEquilibriumReaction/fastEquilibriumReaction.C
 potentialModels/potentialManager/potentialManager.C
@@ -13,3 +12,4 @@ currentModels/ButlerVolmer/ButlerVolmer.C
 currentModels/concentrationButlerVolmer/concentrationButlerVolmer.C
 
 EXE = $(FOAM_USER_APPBIN)/electroChem
+

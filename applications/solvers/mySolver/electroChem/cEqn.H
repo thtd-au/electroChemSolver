@@ -84,6 +84,25 @@ forAll(c, i)
     tmp<volScalarField> tMigrationSource(fvc::div(migrationFlux));
     const scalarField cBeforeSolve(ci.primitiveField());
 
+    // Optional positive sink diagonal for kinetic source stabilization.
+    // rhsCorrection preserves the exact frozen reaction source at cBeforeSolve.
+    scalarField implicitRhs;
+    tmp<volScalarField> tImplicitSink
+    (
+        reactionMgr.implicitConsumption(i, implicitRhs)
+    );
+    volScalarField implicitRhsField
+    (
+        IOobject
+        (
+            "implicitRhs_" + species[i], runTime.timeName(), mesh,
+            IOobject::NO_READ, IOobject::NO_WRITE, false
+        ),
+        mesh,
+        dimensionedScalar("zero", dimMoles/dimVolume/dimTime, 0.0)
+    );
+    implicitRhsField.primitiveFieldRef() = implicitRhs;
+
     // Retain the options matrix from this assembly for failure-only accounting.
     // It is evaluated exactly once, as in the original equation.
     tmp<fvScalarMatrix> tOptions(fvOptions(ci));
@@ -96,6 +115,8 @@ forAll(c, i)
       + tMigrationSource()
       + tReactionSource()
       + tOptions()
+      + implicitRhsField
+      - fvm::Sp(tImplicitSink(), ci)
     );
 
     ciEqn.relax();
@@ -192,7 +213,7 @@ forAll(c, i)
         scalar before = 0, oldTimeC = 0, after = 0;
         scalar transient = 0, advection = 0, diffusion = 0;
         scalar migration = 0, kinetic = 0, equilibrium = 0;
-        scalar optionSource = 0, numericalClosure = 0;
+        scalar optionSource = 0, implicitCorrection = 0, numericalClosure = 0;
         vector cellCentre(vector::zero);
         label globalCell = 0;
         bool optionOffDiagonal = false;
@@ -210,6 +231,8 @@ forAll(c, i)
             migration = tMigrationSource()[celli];
             kinetic = RcKinetic[i][celli];
             equilibrium = RcEquilibrium[i][celli];
+            implicitCorrection = tImplicitSink()[celli]
+                *(cBeforeSolve[celli] - ci[celli]);
             // Matrix source and diagonal have volume-integrated units.
             // Report the local net source contribution; if an fvOption
             // introduces neighbour coefficients, label this as approximate.
@@ -230,7 +253,7 @@ forAll(c, i)
                 optionsMatrix.hasUpper() || optionsMatrix.hasLower();
             numericalClosure = transient -
                 (advection + diffusion + migration + kinetic
-               + equilibrium + optionSource);
+               + equilibrium + implicitCorrection + optionSource);
         }
         reduce(before, sumOp<scalar>());
         reduce(oldTimeC, sumOp<scalar>());
@@ -244,6 +267,7 @@ forAll(c, i)
         reduce(kinetic, sumOp<scalar>());
         reduce(equilibrium, sumOp<scalar>());
         reduce(optionSource, sumOp<scalar>());
+        reduce(implicitCorrection, sumOp<scalar>());
         reduce(numericalClosure, sumOp<scalar>());
         reduce(optionOffDiagonal, orOp<bool>());
 
@@ -253,6 +277,7 @@ forAll(c, i)
         const scalar stepSize = runTime.deltaTValue();
         Info<< nl
             << "  failing species: " << species[i] << nl
+            << "  min(c)=" << minCi << " mol/m3" << nl
             << "  time=" << runTime.timeName()
             << " s, Picard=" << testedPicardStates
             << ", owner rank=" << ownerRank << nl
@@ -275,7 +300,9 @@ forAll(c, i)
         (
             i, ownerRank, ownerCell, equilibrium*stepSize, stepSize
         );
-        Info<< "    fvOptions (assembled local estimate)="
+        Info<< "    Semi-implicit kinetic correction="
+            << implicitCorrection*stepSize << nl
+            << "    fvOptions (assembled local estimate)="
             << optionSource*stepSize << nl
             << "    Numerical closure (LHS - RHS)="
             << numericalClosure*stepSize << nl;

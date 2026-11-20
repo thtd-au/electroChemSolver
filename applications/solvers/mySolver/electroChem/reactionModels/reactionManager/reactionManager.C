@@ -838,7 +838,9 @@ tmp<volScalarField> reactionManager::implicitConsumption
     {
         const reactionRecord& rec = reactions_[kineticReactionIndices_[k]];
         const scalar stoich = reactionStoich(rec, speciesI);
-        if (stoich >= 0.0) continue;
+        // A reversible reaction can consume forward reactants and backward
+        // products. The model decides whether this species has a sink.
+        if (mag(stoich) <= SMALL) continue;
 
         nu = 0.0;
         forAll(rec.speciesIndices, j)
@@ -1752,7 +1754,6 @@ void reactionManager::reportFailureReactionContributions
     {
         const reactionRecord& rec = reactions_[kineticReactionIndices_[k]];
         const scalar stoich = reactionStoich(rec, speciesI);
-        if (mag(stoich) <= SMALL) continue;
         scalar value = ownerRank == Pstream::myProcNo() && ownerCell >= 0
             ? stepSize*stoich*kineticRates_[k][ownerCell] : scalar(0);
         reduce(value, sumOp<scalar>());

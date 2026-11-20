@@ -1,7 +1,6 @@
 EXE_INC = \
     -IreactionModels/reactionManager \
-    -IreactionModels/multiplicativeMonod \
-    -IreactionModels/semiImplicitMonod \
+    -IreactionModels/microbialMonod \
     -IreactionModels/reversibleKineticReaction \
     -IreactionModels/fastEquilibriumReaction \
     -IpotentialModels/potentialManager \

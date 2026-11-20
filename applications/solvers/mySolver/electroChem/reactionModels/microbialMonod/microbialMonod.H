@@ -1,12 +1,12 @@
-#ifndef multiplicativeMonod_H
-#define multiplicativeMonod_H
+#ifndef microbialMonod_H
+#define microbialMonod_H
 
 #include "reactionManager.H"
 
 namespace Foam
 {
 
-class multiplicativeMonod : public reactionModel
+class microbialMonod : public reactionModel
 {
 protected:
     enum formType { firstOrder, monod };
@@ -19,11 +19,12 @@ protected:
     scalar X_;
     scalar Xfilm_;
     const scalarField* filmIndicator_;
+    bool semiImplicit_;
 
 public:
-    TypeName("multiplicativeMonod");
+    TypeName("microbialMonod");
 
-    multiplicativeMonod
+    microbialMonod
     (
         const word& name,
         const dictionary& dict,
@@ -33,6 +34,14 @@ public:
     categoryType category() const override { return kinetic; }
     void setBiofilmIndicator(const scalarField* indicator) override
     { filmIndicator_ = indicator; }
+
+    scalar implicitConsumptionCoefficient
+    (
+        const label celli,
+        const label speciesI,
+        const scalarField& concentrations,
+        const scalarField& nu
+    ) const override;
 
     scalar kineticRate
     (

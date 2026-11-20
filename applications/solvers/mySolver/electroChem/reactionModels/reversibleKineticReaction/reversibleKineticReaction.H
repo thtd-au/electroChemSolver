@@ -10,6 +10,7 @@ class reversibleKineticReaction : public reactionModel
 {
     scalar kf_;
     scalar kb_;
+    bool semiImplicit_;
 
 public:
     TypeName("reversibleKineticReaction");
@@ -22,6 +23,14 @@ public:
     );
 
     categoryType category() const override { return kinetic; }
+
+    scalar implicitConsumptionCoefficient
+    (
+        const label celli,
+        const label speciesI,
+        const scalarField& concentrations,
+        const scalarField& nu
+    ) const override;
 
     scalar kineticRate
     (

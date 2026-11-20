@@ -1,14 +1,14 @@
-#include "multiplicativeMonod.H"
+#include "microbialMonod.H"
 #include "addToRunTimeSelectionTable.H"
 #include <cmath>
 
 namespace Foam
 {
 
-defineTypeNameAndDebug(multiplicativeMonod, 0);
-addToRunTimeSelectionTable(reactionModel, multiplicativeMonod, dictionary);
+defineTypeNameAndDebug(microbialMonod, 0);
+addToRunTimeSelectionTable(reactionModel, microbialMonod, dictionary);
 
-multiplicativeMonod::multiplicativeMonod
+microbialMonod::microbialMonod
 (
     const word& name,
     const dictionary& dict,
@@ -24,8 +24,32 @@ multiplicativeMonod::multiplicativeMonod
     X_(dict.found("biomass") ? dict.subDict("biomass").get<scalar>("planktonic")
                               : dict.get<scalar>("X")),
     Xfilm_(dict.found("biomass") ? dict.subDict("biomass").get<scalar>("biofilm") : X_),
-    filmIndicator_(nullptr)
+    filmIndicator_(nullptr),
+    semiImplicit_(false)
 {
+    if (dict.found("sourceTreatment") && dict.found("timestepping"))
+    {
+        FatalIOErrorInFunction(dict)
+            << "Reaction " << name_ << ": specify only sourceTreatment, "
+            << "not both sourceTreatment and timestepping" << exit(FatalIOError);
+    }
+    const word treatment
+    (
+        dict.lookupOrDefault<word>
+        (
+            "sourceTreatment",
+            dict.lookupOrDefault<word>("timestepping", "explicit")
+        )
+    );
+    if (treatment != "explicit" && treatment != "semiImplicit")
+    {
+        FatalIOErrorInFunction(dict)
+            << "Reaction " << name_ << ": unsupported sourceTreatment "
+            << treatment << "; expected explicit or semiImplicit"
+            << exit(FatalIOError);
+    }
+    semiImplicit_ = treatment == "semiImplicit";
+
     if (dict.found("biomass") && dict.found("X"))
     {
         FatalIOErrorInFunction(dict)
@@ -154,7 +178,7 @@ multiplicativeMonod::multiplicativeMonod
     }
 }
 
-scalar multiplicativeMonod::kineticRate
+scalar microbialMonod::kineticRate
 (
     const label celli,
     const scalarField& concentrations,
@@ -186,6 +210,50 @@ scalar multiplicativeMonod::kineticRate
     }
 
     return rate;
+}
+
+scalar microbialMonod::implicitConsumptionCoefficient
+(
+    const label celli,
+    const label speciesI,
+    const scalarField& concentrations,
+    const scalarField& nu
+) const
+{
+    if (!semiImplicit_ || nu[speciesI] >= 0.0) return 0.0;
+
+    // Only a substrate with its own concentration factor can be made
+    // implicit this way. Non-substrate reactants retain explicit kinetics.
+    label target = -1;
+    forAll(substrateIndices_, j)
+        if (substrateIndices_[j] == speciesI) target = j;
+    if (target < 0) return 0.0;
+
+    const scalar cSelf = concentrations[speciesI];
+    if (cSelf <= cThreshold_[target]) return 0.0;
+
+    const scalar localX = filmIndicator_ && (*filmIndicator_)[celli] > 0.5
+        ? Xfilm_ : X_;
+    scalar coeff = -nu[speciesI]*value_*localX;
+
+    forAll(substrateIndices_, j)
+    {
+        const scalar cj = concentrations[substrateIndices_[j]];
+        if (cj <= cThreshold_[j]) return 0.0;
+        if (j == target)
+        {
+            // r = coeff * max(c_self - threshold, 0).
+            // This form avoids dividing by tiny available concentrations.
+            if (forms_[j] == monod) coeff /= (cj + K_[j]);
+        }
+        else
+        {
+            const scalar available = cj - cThreshold_[j];
+            if (forms_[j] == firstOrder) coeff *= available;
+            else coeff *= available/(cj + K_[j]);
+        }
+    }
+    return coeff;
 }
 
 } // End namespace Foam
