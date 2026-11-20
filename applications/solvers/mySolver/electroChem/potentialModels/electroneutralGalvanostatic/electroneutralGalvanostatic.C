@@ -70,8 +70,12 @@ electroneutralGalvanostatic::electroneutralGalvanostatic
     jDiffFlux_(nullptr),
     deltaPhiCorrection_(nullptr),
     hasFixedPotentialCorrection_(false),
-    profilingLog_(mesh.time().controlDict().optionalSubDict("profiling")
-        .getOrDefault<Switch>("log", false))
+    profilingLog_([&]()
+    {
+        const word mode = mesh.time().controlDict()
+            .optionalSubDict("profiling").getOrDefault<word>("log", "false");
+        return mode == "full" || mode == "true";
+    }())
 {
     if (minConductivity_ <= 0.0)
     {

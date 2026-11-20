@@ -35,6 +35,8 @@ int main(int argc, char *argv[])
     #include "initContinuityErrs.H"
     #include "createDyMControls.H"
     #include "createFields.H"
+    // Only needed by the solver time loop, not postProcess.H.
+    const bool profilingLog = (profilingLogMode != "false");
     const bool profilingEnabled = profilingPrint || profilingLog;
     #include "createUfIfPresent.H"
     turbulence->validate();
@@ -115,7 +117,7 @@ int main(int argc, char *argv[])
     labelList profileCalls(nProfileSections, 0);
     scalar profileOuterTotal = 0.0;
     label profileOuterCalls = 0;
-    const auto profileAppend = [&](const fileName& path,
+    const auto appendLogRow = [&](const fileName& path,
         const std::string& header, const std::string& line)
     {
         if (!Pstream::master()) return;
@@ -125,13 +127,13 @@ int main(int argc, char *argv[])
         previous.close();
         std::ofstream output(path.c_str(), std::ios::app);
         if (!output)
-            FatalErrorInFunction << "Cannot open profiling file " << path
+            FatalErrorInFunction << "Cannot open log file " << path
                 << exit(FatalError);
         if (empty) output << header << '\n';
         output << line << '\n';
         output.flush();
         if (!output)
-            FatalErrorInFunction << "Cannot write profiling file " << path
+            FatalErrorInFunction << "Cannot write log file " << path
                 << exit(FatalError);
     };
     if (profilingLog && Pstream::master())
@@ -407,7 +409,7 @@ int main(int argc, char *argv[])
                         << testedPicardStates << ' ' << maxOuter;
                     forAll(times, si) row << ' ' << times[si];
                     row << ' ' << maxOther;
-                    profileAppend
+                    appendLogRow
                     (
                         runTime.globalPath()/"postProcessing"/"profiling"/"iterations.dat",
                         "# time picard outerWall_s current_s kinetics_s transport_s constraints_s potential_s equilibrium_s reports_s other_s",
@@ -430,6 +432,7 @@ int main(int argc, char *argv[])
 
         if (!electroChemConverged)
         {
+            currentMgr.writeFailureSnapshot(mesh, "picardNotConverged");
             Info<< nl
                 << "Final electrochemical constraint state after "
                 << testedPicardStates << " transported states:" << nl;
@@ -539,39 +542,31 @@ int main(int argc, char *argv[])
 
         runTime.write();
 
-        // Optional accepted-state statistics at the normal field-write times.
-        // Use the global case path and master rank only, including in parallel.
-        if (Pstream::master() && runTime.writeTime()
-         && picardLog)
+        // Accepted-state Picard summary at the selected log cadence.
+        // Only master appends to the case-global file.
+        if (Pstream::master()
+         && (picardLogMode == "every"
+          || (picardLogMode == "writeInterval" && runTime.writeTime())))
         {
             const fileName picardDir
                 (runTime.globalPath()/"postProcessing"/"picard");
             mkDir(picardDir);
-            const fileName picardPath(picardDir/"picard.dat");
-            // Append across restarts/toggle changes; header only for empty files.
-            std::ifstream existing(picardPath.c_str());
-            const bool writeHeader =
-                existing.peek() == std::ifstream::traits_type::eof();
-            existing.close();
-            std::ofstream picardData(picardPath.c_str(), std::ios::app);
-            if (!picardData)
-                FatalErrorInFunction << "Cannot open Picard log "
-                    << picardPath << exit(FatalError);
-            if (writeHeader)
-                picardData << "# time EqPicardIter ENPicardIter "
-                    << "BVPicardIter totalPicardIter runTime\n";
-            // Match the summary: first sweep in the final uninterrupted passing
-            // sequence. Inactive constraints use zero. Retry solves are excluded.
-            picardData << runTime.value() << ' '
-                << (reactionMgr.nEquilibriumReactions() ? equilibriumLastFailed + 1 : 0)
-                << ' ' << (potentialMgr.active() ? electroneutralityLastFailed + 1 : 0)
-                << ' ' << (currentMgr.requiresPotentialCoupling() ? currentLastFailed + 1 : 0)
-                << ' ' << testedPicardStates
-                << ' ' << runTime.elapsedCpuTime() << '\n';
-            picardData.flush();
-            if (!picardData)
-                FatalErrorInFunction << "Cannot write Picard log "
-                    << picardPath << exit(FatalError);
+            std::ostringstream row;
+            row << std::setprecision(12) << runTime.value() << ' '
+                // Counts are the first sweeps of the final passing sequences.
+                << (reactionMgr.nEquilibriumReactions()
+                    ? equilibriumLastFailed + 1 : 0) << ' '
+                << (potentialMgr.active()
+                    ? electroneutralityLastFailed + 1 : 0) << ' '
+                << (currentMgr.requiresPotentialCoupling()
+                    ? currentLastFailed + 1 : 0) << ' '
+                << testedPicardStates << ' ' << runTime.elapsedCpuTime();
+            appendLogRow
+            (
+                picardDir/"picard.dat",
+                "# time EqPicardIter ENPicardIter BVPicardIter totalPicardIter runTime",
+                row.str()
+            );
         }
 
         if (profilingEnabled)
@@ -590,7 +585,7 @@ int main(int argc, char *argv[])
                     << testedPicardStates << ' ' << stepWall << ' '
                     << maxOuter;
                 forAll(maxSections, si) row << ' ' << maxSections[si];
-                if (profilingLog) profileAppend
+                if (profilingLog) appendLogRow
                 (
                     runTime.globalPath()/"postProcessing"/"profiling"/"timesteps.dat",
                     "# time picard stepWall_s outerWall_s current_s kinetics_s transport_s constraints_s potential_s equilibrium_s reports_s",

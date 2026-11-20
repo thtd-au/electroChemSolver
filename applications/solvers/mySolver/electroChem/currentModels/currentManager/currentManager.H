@@ -58,6 +58,8 @@ public:
     virtual void report() const {}
     // Optional accepted-state output; no electrode kinetics in constantCurrent.
     virtual void writeDiagnostics() {}
+    // Failure-only output may use an unconverged state. No new evaluation.
+    virtual void writeFailureState() const {}
 
     // Native OpenFOAM face-field output at normal controlDict write times.
     // Uses the last accepted/currently frozen per-face electrode currents.
@@ -91,6 +93,9 @@ public:
     bool converged() const { return model_->converged(); }
     void report() const { model_->report(); }
     void writeDiagnostics() { model_->writeDiagnostics(); }
+    // On failure, write all currently registered fields (even NO_WRITE),
+    // plus model-specific state that has no registered field representation.
+    void writeFailureSnapshot(const fvMesh& mesh, const word& reason) const;
     void writeElectrodeCurrent() const { model_->writeElectrodeCurrent(); }
 
     const surfaceScalarField& electrodeCurrentDensity() const

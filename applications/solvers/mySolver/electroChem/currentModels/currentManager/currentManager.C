@@ -1,4 +1,5 @@
 #include "currentManager.H"
+#include "HashTable.H"
 
 namespace Foam
 {
@@ -162,6 +163,63 @@ currentManager::currentManager
 :
     model_(currentModel::New(mesh, electroChemistry, phiE))
 {}
+
+// Emergency snapshots belong to the current-manager output path because
+// it can also export model state (BV phiS) that is not registered on the mesh.
+// No solver, boundary condition or accepted-state diagnostic is re-evaluated.
+namespace
+{
+template<class Field>
+label writeRegisteredFailureFields(const fvMesh& mesh)
+{
+    const HashTable<const Field*> fields(mesh.lookupClass<Field>());
+    for
+    (
+        auto iter = fields.cbegin();
+        iter != fields.cend();
+        ++iter
+    )
+    {
+        if (!iter()->write())
+        {
+            WarningInFunction
+                << "Could not write failure field " << iter()->name() << nl;
+        }
+    }
+    return fields.size();
+}
+} // anonymous namespace
+
+void currentManager::writeFailureSnapshot
+(
+    const fvMesh& mesh,
+    const word& reason
+) const
+{
+    Info<< "Failure snapshot (" << reason << ") at time "
+        << mesh.time().timeName()
+        << ": writing registered fields, including NO_WRITE fields" << nl;
+
+    // Export unregistered model state first; the registered mesh fields
+    // remain unchanged and are written without the normal output-time gate.
+    model_->writeFailureState();
+
+    label count = 0;
+    count += writeRegisteredFailureFields<volScalarField>(mesh);
+    count += writeRegisteredFailureFields<volVectorField>(mesh);
+    count += writeRegisteredFailureFields<volSphericalTensorField>(mesh);
+    count += writeRegisteredFailureFields<volSymmTensorField>(mesh);
+    count += writeRegisteredFailureFields<volTensorField>(mesh);
+    count += writeRegisteredFailureFields<surfaceScalarField>(mesh);
+    count += writeRegisteredFailureFields<surfaceVectorField>(mesh);
+    count += writeRegisteredFailureFields<surfaceSphericalTensorField>(mesh);
+    count += writeRegisteredFailureFields<surfaceSymmTensorField>(mesh);
+    count += writeRegisteredFailureFields<surfaceTensorField>(mesh);
+
+    Info<< "Failure snapshot attempted " << count
+        << " registered field writes per rank at time "
+        << mesh.time().timeName() << nl;
+}
 
 } // End namespace Foam
 

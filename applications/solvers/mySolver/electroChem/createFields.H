@@ -152,18 +152,35 @@ const dictionary& controlDict = runTime.controlDict();
 // Profiling controls: optional and independently disabled by default.
 // Profiling files and summaries are separate from the Picard convergence log.
 Switch profilingPrint(false);
-Switch profilingLog(false);
-Switch picardLog(false);
+word profilingLogMode("false"); // false | minimal | full
+word picardLogMode("false");    // false | writeInterval | every
 
 if (controlDict.found("profiling"))
 {
     const dictionary& d = controlDict.subDict("profiling");
     profilingPrint = d.getOrDefault<Switch>("print", false);
-    profilingLog = d.getOrDefault<Switch>("log", false);
+    profilingLogMode = d.getOrDefault<word>("log", "false");
+    // Compatibility with the previous profiling/log boolean syntax.
+    if (profilingLogMode == "true") profilingLogMode = "full";
+    if (profilingLogMode != "false" && profilingLogMode != "minimal"
+     && profilingLogMode != "full")
+    {
+        FatalIOErrorInFunction(d)
+            << "profiling/log must be false, minimal, or full"
+            << exit(FatalIOError);
+    }
 }
 
-// Existing independent Picard iteration-count log, written at writeTime.
-picardLog = controlDict.getOrDefault<Switch>("picardLog", false);
+picardLogMode = controlDict.getOrDefault<word>("picardLog", "false");
+// Preserve old picardLog true as the normal field-write cadence.
+if (picardLogMode == "true") picardLogMode = "writeInterval";
+if (picardLogMode != "false" && picardLogMode != "writeInterval"
+ && picardLogMode != "every")
+{
+    FatalIOErrorInFunction(controlDict)
+        << "picardLog must be false, writeInterval, or every"
+        << exit(FatalIOError);
+}
 
 // Species control
 Switch printCFields(false);

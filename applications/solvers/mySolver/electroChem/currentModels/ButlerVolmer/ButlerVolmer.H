@@ -5,7 +5,6 @@
 #include "scalarList.H"
 #include "labelList.H"
 #include "scalarField.H"
-#include "OFstream.H"
 
 namespace Foam
 {
@@ -40,8 +39,6 @@ protected:
     label relaxationTimeIndex_;
     bool haveResidual_;
     bool initialized_, evaluated_, converged_;
-
-    autoPtr<OFstream> electrodePotentialLog_, cellVoltageLog_;
 
     scalar currentTolerance(const scalar value) const;
     // Secondary constructor defers correct() until derived parameters exist.
@@ -86,6 +83,7 @@ public:
     virtual bool converged() const;
     virtual void report() const;
     virtual void writeDiagnostics();
+    virtual void writeFailureState() const;
 };
 
 } // namespace Foam

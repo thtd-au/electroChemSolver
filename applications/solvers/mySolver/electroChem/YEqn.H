@@ -37,6 +37,7 @@ forAll(Y, i)
         const scalar minYi = gMin(Y[i].primitiveField());
         if (minYi < 0.0)
         {
+            currentMgr.writeFailureSnapshot(mesh, "negativeMassFraction");
             FatalErrorInFunction
                 << "Negative derived mass fraction for " << species[i]
                 << ": min(Y)=" << minYi << nl
@@ -56,6 +57,7 @@ if (inertIndex >= 0)
     const scalar minYInert = gMin(Y[inertIndex].primitiveField());
     if (minYInert < 0.0)
     {
+        currentMgr.writeFailureSnapshot(mesh, "negativeInertClosure");
         FatalErrorInFunction
             << "Inert mass-fraction closure is negative for "
             << species[inertIndex] << ": min(Y_inert)=" << minYInert << nl

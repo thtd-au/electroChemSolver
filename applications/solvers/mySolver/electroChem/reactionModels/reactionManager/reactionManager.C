@@ -206,8 +206,12 @@ reactionManager::reactionManager
     equilibriumFBL_(false), equilibriumFractionToBoundary_(0.99),
     responseSolver_(), transportMatrices_(), responseTrials_(),
     responseOperators_(), equilibriumParticipating_(),
-    profilingLog_(mesh.time().controlDict().optionalSubDict("profiling")
-        .getOrDefault<Switch>("log", false)),
+    profilingLog_([&]()
+    {
+        const word mode = mesh.time().controlDict()
+            .optionalSubDict("profiling").getOrDefault<word>("log", "false");
+        return mode == "full" || mode == "true";
+    }()),
     responseSolveCalls_(0), responseLinearIterations_(0),
     responseAssemblySeconds_(0), responseSolveSeconds_(0),
     coupledRestart_(20), coupledMaxIter_(100),

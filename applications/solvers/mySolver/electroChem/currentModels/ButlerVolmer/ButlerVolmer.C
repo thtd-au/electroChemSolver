@@ -11,6 +11,8 @@
 #include <stdexcept>
 #include <cmath>
 #include <limits>
+#include <fstream>
+#include <iomanip>
 
 namespace Foam
 {
@@ -709,6 +711,33 @@ void ButlerVolmer::report() const
     }
 }
 
+void ButlerVolmer::writeFailureState() const
+{
+    // Unlike writeDiagnostics(), this is safe for an unconverged Picard state:
+    // it exports only the frozen metal-potential values already held by BV.
+    if (!initialized_) return;
+    surfaceScalarField failurePhiS
+    (
+        IOobject("failure_phiS", mesh_.time().timeName(), mesh_,
+            IOobject::NO_READ, IOobject::NO_WRITE, false),
+        mesh_, dimensionedScalar("zero", phiE_.dimensions(), 0.0)
+    );
+    forAll(electrodeNames_, e)
+    {
+        fvsPatchScalarField& patch =
+            failurePhiS.boundaryFieldRef()[patchIDs_[e]];
+        forAll(patch, facei) patch[facei] = phiS_[e];
+    }
+    failurePhiS.write();
+    if (Pstream::master())
+    {
+        Info<< "Failure electrode metal potentials [V]:";
+        forAll(electrodeNames_, e)
+            Info<< " " << electrodeNames_[e] << "=" << phiS_[e];
+        Info<< nl;
+    }
+}
+
 void ButlerVolmer::writeDiagnostics()
 {
     // Accepted-state diagnostics only. Never solve a root or evaluate a BC here.
@@ -852,49 +881,67 @@ void ButlerVolmer::writeDiagnostics()
         writeSurface("electrodePotentialMask",6);
         if (referenceState_&&(writeEq||writeEta)) writeSurface("equilibriumValidity",7);
     }
-    if (!Pstream::master()) return;
-    const fileName startName(Foam::name(mesh_.time().startTime().value()));
-    if (writeElectrodes)
+    // Combined, append-only electrode log; one row per accepted write time.
+    // Reopen at each write to preserve previous rows across solver restarts.
+    if (!Pstream::master() || !(writeElectrodes || (outputTime && writeCell)))
+        return;
+
+    const fileName dir(mesh_.time().globalPath()/"postProcessing"/"electrodes");
+    mkDir(dir);
+    const fileName path(dir/"electrodes.dat");
+    std::ifstream existing(path.c_str());
+    const bool writeHeader = existing.peek() == std::ifstream::traits_type::eof();
+    existing.close();
+
+    std::ofstream electrodeLog(path.c_str(), std::ios::app);
+    if (!electrodeLog)
+        FatalErrorInFunction << "Cannot open electrode log " << path
+            << exit(FatalError);
+    electrodeLog << std::setprecision(12);
+    if (writeHeader)
     {
-        if (!electrodePotentialLog_.valid())
+        electrodeLog
+            << "# Potentials [V], currents [A], area means; oxidation-positive current\n"
+            << "# anode=" << electrodeNames_[anode]
+            << " cathode=" << electrodeNames_[cathode] << "\n"
+            << "# time Vcell Veq Vactivation Velectrolyte Vexcess closure";
+        if (referenceState_)
+            electrodeLog << " VeqRef Vconcentration VexcessRef equilibriumValid";
+        forAll(electrodeNames_, e)
         {
-            const fileName dir(mesh_.time().globalPath()/"postProcessing"/"phiS"/startName);
-            mkDir(dir);electrodePotentialLog_.reset(new OFstream(dir/"electrodes.dat"));
-            electrodePotentialLog_().precision(12);
-            electrodePotentialLog_()<< "# Potentials [V], currents [A]; area means; oxidation-positive I" << nl
-                << "# time electrode phiS phiEmean Eeq etaMin etaMean etaMax Iapplied Itarget";
-            if (referenceState_) electrodePotentialLog_()<< " Eref etaRefMean equilibriumValid";
-            electrodePotentialLog_()<< nl;
+            const word& name = electrodeNames_[e];
+            electrodeLog << " phiS_" << name << " phiEmean_" << name
+                << " Eeq_" << name << " etaMin_" << name
+                << " etaMean_" << name << " etaMax_" << name
+                << " Iapplied_" << name << " Itarget_" << name;
+            if (referenceState_)
+                electrodeLog << " Eref_" << name << " etaRefMean_" << name
+                    << " equilibriumValid_" << name;
         }
-        forAll(electrodeNames_,e)
-        {
-            electrodePotentialLog_()<< mesh_.time().value()<< ' '<<electrodeNames_[e]<< ' '
-                <<phiS_[e]<< ' '<<meanPhiE[e]<< ' '<<meanEq[e]<< ' '
-                <<minEta[e]<< ' '<<meanEta[e]<< ' '<<maxEta[e]<< ' '
-                <<actualCurrent_[e]<< ' '<<targetCurrent_[e];
-            if (referenceState_) electrodePotentialLog_()<< ' '<<Ebase_[e]<< ' '
-                <<meanEtaRef[e]<< ' '<<equilibriumValid[e];
-            electrodePotentialLog_()<< nl;
-        }
-        electrodePotentialLog_().flush();
+        electrodeLog << '\n';
     }
-    if (outputTime&&writeCell)
+    electrodeLog << mesh_.time().value() << ' ' << cell << ' '
+        << budget.equilibrium << ' ' << budget.activation << ' '
+        << electrolyte << ' ' << budget.excess << ' ' << budget.closure;
+    if (referenceState_)
+        electrodeLog << ' ' << eqRef << ' ' << concentration << ' '
+            << excessRef << ' ' << valid;
+    forAll(electrodeNames_, e)
     {
-        if (!cellVoltageLog_.valid())
-        {
-            const fileName dir(mesh_.time().globalPath()/"postProcessing"/"cellVoltage"/startName);
-            mkDir(dir);cellVoltageLog_.reset(new OFstream(dir/"cellVoltage.dat"));
-            cellVoltageLog_().precision(12);
-            cellVoltageLog_()<< "# Signed anode-minus-cathode budget [V]; area means" << nl
-                << "# time Vcell Veq Vactivation Velectrolyte Vexcess closure";
-            if (referenceState_) cellVoltageLog_()<< " VeqRef Vconcentration VexcessRef equilibriumValid";
-            cellVoltageLog_()<< nl;
-        }
-        cellVoltageLog_()<<mesh_.time().value()<< ' '<<cell<< ' '<<budget.equilibrium<< ' '
-            <<budget.activation<< ' '<<electrolyte<< ' '<<budget.excess<< ' '<<budget.closure;
-        if (referenceState_) cellVoltageLog_()<< ' '<<eqRef<< ' '<<concentration<< ' '<<excessRef<< ' '<<valid;
-        cellVoltageLog_()<< nl;cellVoltageLog_().flush();
+        electrodeLog << ' ' << phiS_[e] << ' ' << meanPhiE[e]
+            << ' ' << meanEq[e] << ' ' << minEta[e]
+            << ' ' << meanEta[e] << ' ' << maxEta[e]
+            << ' ' << actualCurrent_[e] << ' ' << targetCurrent_[e];
+        if (referenceState_)
+            electrodeLog << ' ' << Ebase_[e] << ' ' << meanEtaRef[e]
+                << ' ' << equilibriumValid[e];
     }
+    electrodeLog << '\n';
+    electrodeLog.flush();
+    if (!electrodeLog)
+        FatalErrorInFunction << "Cannot write electrode log " << path
+            << exit(FatalError);
+
 }
 
 } // namespace Foam
