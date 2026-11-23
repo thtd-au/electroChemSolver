@@ -141,6 +141,11 @@ int main(int argc, char *argv[])
 
     Info<< "\nStarting time loop\n" << endl;
 
+    label equilibriumFallbackEvents = 0;
+    label equilibriumFallbackRecovered = 0;
+    label equilibriumFallbackRetries = 0;
+    label equilibriumFallbackZeroAccepts = 0;
+    label equilibriumFallbackTimeSteps = 0;
     label picardTimeSteps = 0;
     label picardMaxUsed = 0;
     scalar picardTotalUsed = 0.0;
@@ -220,10 +225,28 @@ int main(int argc, char *argv[])
             }
         }
 
+        label equilibriumFallbackEventsThisStep = 0;
+
         // --- Coupled electrochemical Picard loop
         const dictionary& picardDict = mesh.solutionDict().subDict("Picard");
         const label maxPicardIter = picardDict.get<label>("maxIter");
         const dictionary& transportPicard = picardDict.subDict("transport");
+        const dictionary fallbackControls =
+            picardDict.subDict("equilibrium").optionalSubDict("fallback");
+        const bool equilibriumFallbackEnabled =
+            fallbackControls.lookupOrDefault<bool>("enabled", false);
+        const scalar equilibriumFallbackReduction =
+            fallbackControls.lookupOrDefault<scalar>("reduction", 0.5);
+        const label equilibriumFallbackMaxRetries =
+            fallbackControls.lookupOrDefault<label>("maxRetries", 8);
+        if (equilibriumFallbackEnabled
+         && (equilibriumFallbackReduction <= 0
+          || equilibriumFallbackReduction >= 1
+          || !std::isfinite(equilibriumFallbackReduction)
+          || equilibriumFallbackMaxRetries < 0))
+            FatalIOErrorInFunction(fallbackControls)
+                << "EQ fallback requires 0 < reduction < 1 and maxRetries >= 0"
+                << exit(FatalIOError);
         const scalar negativeConcentrationTolerance = transportPicard.get<scalar>("negativeConcentrationTolerance");
 
         if (negativeConcentrationTolerance < 0.0)
@@ -300,8 +323,14 @@ int main(int argc, char *argv[])
             // transport must be feasible before any constraints are evaluated.
             const bool safeguardInitialGuess = picardI == 0
                 && reactionMgr.usingAcceptedEquilibriumGuess();
+            const bool safeguardEquilibriumCorrection =
+                equilibriumFallbackEnabled && picardI > 0
+                && reactionMgr.hasEquilibriumCorrection();
             PtrList<volScalarField> transportStart
-                (safeguardInitialGuess ? c.size() : 0);
+            (
+                (safeguardInitialGuess || safeguardEquilibriumCorrection)
+              ? c.size() : 0
+            );
             forAll(transportStart, i)
                 transportStart.set
                 (
@@ -316,10 +345,17 @@ int main(int argc, char *argv[])
 
             scalar initialGuessScale = 1.0;
             label initialGuessBacktracks = 0;
+            scalar equilibriumRetryScale = 1.0;
+            label equilibriumRetries = 0;
+            bool fallbackStarted = false;
+            word fallbackSpecies;
+            scalar fallbackMinimum = 0;
             for (;;)
             {
                 const bool permitInitialGuessRetry = safeguardInitialGuess
                     && initialGuessScale > 0;
+                const bool permitEquilibriumRetry =
+                    safeguardEquilibriumCorrection && equilibriumRetryScale > 0;
                 bool transportGuessRejected = false;
 
                 // cEqn also supplies S_i = V/aP_i to reactionMgr. Current,
@@ -329,7 +365,21 @@ int main(int argc, char *argv[])
                 const auto profileTransportStart = profileNow();
                 #include "cEqn.H"
                 profileRecord(2, profileTransportStart);
-                if (!transportGuessRejected) break;
+                if (!transportGuessRejected)
+                {
+                    if (fallbackStarted)
+                    {
+                        ++equilibriumFallbackRecovered;
+                        if (equilibriumRetryScale == 0)
+                            ++equilibriumFallbackZeroAccepts;
+                        Info<< "    EQ transport fallback: recovered "
+                            << fallbackSpecies << " min(c)=" << fallbackMinimum
+                            << " mol/m3, accepted correction scale="
+                            << equilibriumRetryScale << ", retries="
+                            << equilibriumRetries << nl;
+                    }
+                    break;
+                }
 
                 // Roll back EVERY species, including boundary values. Keep
                 // physical oldTime fields intact; this is not a new timestep.
@@ -339,6 +389,28 @@ int main(int argc, char *argv[])
                     forAll(c[i].boundaryField(), patchi)
                         c[i].boundaryFieldRef()[patchi]
                             == transportStart[i].boundaryField()[patchi];
+                }
+                if (safeguardEquilibriumCorrection)
+                {
+                    if (!fallbackStarted)
+                    {
+                        fallbackStarted = true;
+                        ++equilibriumFallbackEvents;
+                        ++equilibriumFallbackEventsThisStep;
+                    }
+                    ++equilibriumRetries;
+                    ++equilibriumFallbackRetries;
+                    equilibriumRetryScale =
+                        equilibriumRetries <= equilibriumFallbackMaxRetries
+                      ? equilibriumRetryScale*equilibriumFallbackReduction
+                      : scalar(0);
+                    reactionMgr.scaleLastEquilibriumCorrection(equilibriumRetryScale);
+                    if (picardOutputLevel(runTime.controlDict()) >= 0)
+                        Info<< "    EQ transport fallback: rejected "
+                            << fallbackSpecies << " min(c)=" << fallbackMinimum
+                            << ", retry correction scale="
+                            << equilibriumRetryScale << nl;
+                    continue;
                 }
                 // At most eight halvings, then retry the original zero guess.
                 // If zero also fails, cEqn retains its original fatal check.
@@ -469,6 +541,7 @@ int main(int argc, char *argv[])
             Info<< "Picard: converged in " << testedPicardStates
                 << " iterations" << nl;
         ++picardTimeSteps;
+        if (equilibriumFallbackEventsThisStep) ++equilibriumFallbackTimeSteps;
         picardMaxUsed = max(picardMaxUsed, testedPicardStates);
         picardTotalUsed += testedPicardStates;
         // First state in the final uninterrupted sequence of passing states.
@@ -624,6 +697,15 @@ int main(int argc, char *argv[])
         }
         runTime.printExecutionTime(Info);
     }
+
+    Info<< "Equilibrium transport fallback summary:" << nl
+        << "    events triggered: " << equilibriumFallbackEvents << nl
+        << "    completed timesteps using fallback: "
+        << equilibriumFallbackTimeSteps << nl
+        << "    recovered events: " << equilibriumFallbackRecovered << nl
+        << "    rejected transport trials: " << equilibriumFallbackRetries << nl
+        << "    accepted with zero correction: "
+        << equilibriumFallbackZeroAccepts << nl;
 
     Info<< "Picard iteration summary:" << nl
         << "    completed timesteps: " << picardTimeSteps << nl

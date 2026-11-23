@@ -202,6 +202,9 @@ reactionManager::reactionManager
     lastAcceptedLambda_(), haveAcceptedEquilibriumSources_(false),
     equilibriumInitialGuess_("zero"), usingAcceptedEquilibriumGuess_(false),
     transportResponse_(), residual_(), residualScale_(),
+    kineticSinkReference_(), kineticConcentrationReference_(),
+    correctionBaseLambda_(), correctionAppliedLambda_(),
+    correctionAvailable_(false), correctionOriginalRelaxation_(0),
     equilibriumAbsTol_(), equilibriumRelTol_(), equilibriumRelaxation_(1.0),
     equilibriumFBL_(false), equilibriumFractionToBoundary_(0.99),
     responseSolver_(), transportMatrices_(), responseTrials_(),
@@ -524,6 +527,7 @@ void reactionManager::readEquilibriumControls()
          || entries[i] == "lineSearch"
          || entries[i] == "maxRelaxation"
          || entries[i] == "fractionToBoundary"
+         || entries[i] == "fallback"
          || !eqControls.isDict(entries[i])) continue;
         bool found = false;
         forAll(equilibriumReactionIndices_, r)
@@ -702,6 +706,7 @@ void reactionManager::resetEquilibriumSources()
     const bool useAccepted = equilibriumInitialGuess_ == "lastAccepted"
         && historyValid;
     usingAcceptedEquilibriumGuess_ = useAccepted;
+    correctionAvailable_ = false;
     forAll(lambda_, r)
     {
         if (useAccepted) lambda_[r] = lastAcceptedLambda_[r];
@@ -727,6 +732,28 @@ void reactionManager::scaleInitialEquilibriumGuess(const scalar scale)
         if (scale == 0) lambda_[r] = 0.0;
         else lambda_[r] = scale*lastAcceptedLambda_[r];
     }
+}
+
+
+void reactionManager::scaleLastEquilibriumCorrection(const scalar scale)
+{
+    if (!correctionAvailable_ || !std::isfinite(scale)
+     || scale < 0 || scale > 1)
+        FatalErrorInFunction
+            << "Equilibrium correction retry requires a recorded increment"
+            << " and 0 <= scale <= 1" << exit(FatalError);
+    forAll(lambda_, r)
+    {
+        lambda_[r] = correctionBaseLambda_[r]
+            + scale*correctionAppliedLambda_[r];
+    }
+    lastRelaxation_ = correctionOriginalRelaxation_*scale;
+    lastMaxDeltaLambda_ = 0; // Recomputed from stored applied increments.
+    forAll(correctionAppliedLambda_, r)
+        forAll(correctionAppliedLambda_[r], celli)
+            lastMaxDeltaLambda_ = max(lastMaxDeltaLambda_,
+                mag(scale*correctionAppliedLambda_[r][celli]));
+    reduce(lastMaxDeltaLambda_, maxOp<scalar>());
 }
 
 
@@ -864,6 +891,15 @@ tmp<volScalarField> reactionManager::implicitConsumption
             rhsCorrection[celli] += coeff*concentrations[speciesI];
         }
     }
+    // Store the exact semi-implicit reference from equation assembly. The
+    // response operator is assembled from this same transport equation.
+    if (kineticSinkReference_.size() != species_.size())
+    {
+        kineticSinkReference_.setSize(species_.size());
+        kineticConcentrationReference_.setSize(species_.size());
+    }
+    kineticSinkReference_[speciesI] = sink;
+    kineticConcentrationReference_[speciesI] = c_[speciesI].primitiveField();
     return tSink;
 }
 
@@ -1031,17 +1067,21 @@ void reactionManager::correctEquilibrium()
     // Predict the source refresh that updateKineticRates() will perform at
     // the next sweep, without changing the rates used by the completed sweep.
     List<scalarField> kineticResponse = kineticRefreshResponse();
-    List<scalarField> baseline(species_.size());
+    // Keep the physical kinetic-refresh prediction even when it is unsafe
+    // for mass-action Newton/Jacobian evaluation.
+    List<scalarField> predictedBaseline(species_.size());
+    List<scalarField> newtonBaseline(species_.size());
     bool baselineOK = true;
     scalar maxKineticDeltaC = 0.0;
     scalar worstPrediction = GREAT;
     label worstSpecies = -1, worstCell = -1;
     forAll(c_, i)
     {
-        baseline[i] = c_[i].primitiveField() + kineticResponse[i];
-        forAll(baseline[i], celli)
+        predictedBaseline[i] = c_[i].primitiveField() + kineticResponse[i];
+        newtonBaseline[i] = predictedBaseline[i];
+        forAll(predictedBaseline[i], celli)
         {
-            const scalar prediction = baseline[i][celli];
+            const scalar prediction = predictedBaseline[i][celli];
             if (!std::isfinite(prediction) || prediction < 0)
             {
                 baselineOK = false;
@@ -1068,9 +1108,9 @@ void reactionManager::correctEquilibrium()
         // Identify the first globally worst invalid predicted species/cell.
         reduce(worstPrediction, minOp<scalar>());
         label culpritRank = worstSpecies >= 0
-            && ((!std::isfinite(baseline[worstSpecies][worstCell])
+            && ((!std::isfinite(predictedBaseline[worstSpecies][worstCell])
                     && worstPrediction == -GREAT)
-                || baseline[worstSpecies][worstCell] == worstPrediction)
+                || predictedBaseline[worstSpecies][worstCell] == worstPrediction)
             ? Pstream::myProcNo() : Pstream::nProcs();
         reduce(culpritRank, minOp<label>());
         label culpritSpecies = culpritRank == Pstream::myProcNo()
@@ -1080,23 +1120,20 @@ void reactionManager::correctEquilibrium()
         reduce(culpritSpecies, sumOp<label>());
         reduce(culpritCell, sumOp<label>());
         scalar culpritPrediction = culpritRank == Pstream::myProcNo()
-            ? baseline[worstSpecies][worstCell] : 0.0;
+            ? predictedBaseline[worstSpecies][worstCell] : 0.0;
         reduce(culpritPrediction, sumOp<scalar>());
-        // Do not evaluate mass-action Jacobians at a negative predicted state.
-        // Retain the tested, damped equilibrium-only path on every processor.
-        // This fallback is conservative damping, not a positivity guarantee.
+        // Newton must not evaluate mass-action Jacobians at negative states.
+        // Use the current positive state for that calculation ONLY; keep the
+        // physical kinetic baseline for FBL and predicted trial validation.
         forAll(c_, i)
-        {
-            baseline[i] = c_[i].primitiveField();
-            kineticResponse[i] = 0.0;
-        }
+            newtonBaseline[i] = c_[i].primitiveField();
         relaxationCap = min(relaxationCap, scalar(0.5));
         if (outputLevel_ >= 1)
             Info<< "    EQ fallback: predicted baseline for "
                 << species_[culpritSpecies] << " = " << culpritPrediction
                 << " mol/m3 at owner rank " << culpritRank
                 << " cell " << culpritCell
-                << "; equilibrium-only, relaxation cap="
+                << "; safe Newton reference, kinetic prediction retained, relaxation cap="
                 << relaxationCap << nl;
     }
     else if (outputLevel_ >= 2)
@@ -1112,8 +1149,8 @@ void reactionManager::correctEquilibrium()
     const scalar oldSolveSeconds = responseSolveSeconds_;
     applyTransportMatrixCorrection
     (
-        coupledNewtonDirection(baseline), baseline, kineticResponse,
-        relaxationCap
+        coupledNewtonDirection(newtonBaseline), newtonBaseline,
+        predictedBaseline, kineticResponse, relaxationCap
     );
     lastCorrectionTimeIndex_ = mesh_.time().timeIndex();
     lastResponseCalls_ = responseSolveCalls_ - oldResponseCalls;
@@ -1354,6 +1391,23 @@ List<scalarField> reactionManager::kineticRefreshResponse() const
                     rec.stoichCoeffs[j]*delta;
         }
     }
+    // The prepared transport operator already includes the semi-implicit
+    // kinetic sink on its diagonal. When predicting a refreshed kinetic
+    // source, its matching RHS reference S*c_ref must also be refreshed.
+    // Otherwise the predicted response omits part of the discretization.
+    // Freeze S to the assembled matrix; do not differentiate it here.
+    forAll(sourceDelta, i)
+    {
+        if (i < kineticSinkReference_.size()
+         && kineticSinkReference_[i].size() == mesh_.nCells())
+        {
+            forAll(sourceDelta[i], celli)
+            {
+                sourceDelta[i][celli] += kineticSinkReference_[i][celli]
+                    *(c_[i][celli] - kineticConcentrationReference_[i][celli]);
+            }
+        }
+    }
     // Only equilibrium-participating species have stored transport matrices.
     // Other species keep their current values in the equilibrium prediction.
     const List<scalarField> noDirection;
@@ -1430,6 +1484,7 @@ void reactionManager::applyTransportMatrixCorrection
 (
     const List<scalarField>& direction,
     const List<scalarField>& baseline,
+    const List<scalarField>& predictedBaseline,
     const List<scalarField>& kineticResponse,
     const scalar relaxationCap
 )
@@ -1441,14 +1496,21 @@ void reactionManager::applyTransportMatrixCorrection
     {
         forAll(response[i], celli)
         {
-            const scalar ci = baseline[i][celli];
+            const scalar ci = predictedBaseline[i][celli];
             const scalar dc = response[i][celli];
-            if (!std::isfinite(ci) || ci < 0 || !std::isfinite(dc))
-                FatalErrorInFunction << "Invalid neighbour response for "
-                    << species_[i] << " at cell " << celli
-                    << ": c=" << ci << ", deltaC=" << dc << exit(FatalError);
-            if (equilibriumFBL_ && dc < 0
-             && alpha*(-dc) > equilibriumFractionToBoundary_*ci)
+            if (!std::isfinite(dc))
+                FatalErrorInFunction << "Non-finite neighbour response for "
+                    << species_[i] << " at cell " << celli << exit(FatalError);
+            // A negative kinetic baseline is NOT discarded. A nonpositive
+            // equilibrium response cannot restore it at any positive alpha.
+            if (!std::isfinite(ci) || (ci < 0 && dc <= 0))
+            {
+                alpha = 0;
+                localLimiter = i;
+                localLimiterCell = celli;
+            }
+            else if (equilibriumFBL_ && dc < 0
+                 && alpha*(-dc) > equilibriumFractionToBoundary_*ci)
             {
                 alpha = equilibriumFractionToBoundary_*ci/(-dc);
                 localLimiter = i;
@@ -1460,10 +1522,41 @@ void reactionManager::applyTransportMatrixCorrection
     // A single scalar commutes with A^-1; cell-dependent damping does not.
     const scalar localAlpha = alpha;
     reduce(alpha, minOp<scalar>());
+    // With an invalid kinetic baseline, an infeasible prediction is not
+    // grounds for accepting an equilibrium-only update. Leave the most recent
+    // lambda increment at zero; the existing actual-transport check/fallback
+    // will determine whether the unchanged source is safe.
+    auto leaveSourceUnchanged = [&]()
+    {
+        correctionBaseLambda_ = lambda_;
+        correctionAppliedLambda_.setSize(direction.size());
+        forAll(correctionAppliedLambda_, r)
+            correctionAppliedLambda_[r] = scalarField(direction[r].size(), 0.0);
+        correctionOriginalRelaxation_ = 0;
+        correctionAvailable_ = true;
+        lastRelaxation_ = 0;
+        lastMaxDeltaLambda_ = 0;
+        if (equilibriumDiagnostics_)
+        {
+            forAll(diagnosticAlpha_, celli) diagnosticAlpha_[celli] = 0;
+            forAll(diagnosticDeltaLambda_, r) diagnosticDeltaLambda_[r] = 0;
+            forAll(kineticResponse, i) diagnosticDeltaC_[i] = kineticResponse[i];
+        }
+        if (outputLevel_ >= 1)
+            Info<< "    EQ prediction: no admissible source increment; "
+                << "keeping existing equilibrium sources" << nl;
+    };
     if (!std::isfinite(alpha) || alpha <= 0)
+    {
+        if (lastKineticFallback_)
+        {
+            leaveSourceUnchanged();
+            return;
+        }
         FatalErrorInFunction << "No positive global neighbour-response FBL step "
             << "is feasible (a zero species may have a negative response)."
             << exit(FatalError);
+    }
     {
         scalarField concentrations(species_.size()), nu(species_.size()), dFdc;
         scalar baseSquared = 0.0;
@@ -1496,7 +1589,7 @@ void reactionManager::applyTransportMatrixCorrection
                 {
                     // Kinetic refresh happens in full on the next sweep;
                     // only the equilibrium-source increment is relaxed.
-                    concentrations[i] = baseline[i][celli] + alpha*response[i][celli];
+                    concentrations[i] = predictedBaseline[i][celli] + alpha*response[i][celli];
                     valid = valid && std::isfinite(concentrations[i])
                         && concentrations[i] >= 0;
                 }
@@ -1531,8 +1624,15 @@ void reactionManager::applyTransportMatrixCorrection
             << ", trial scaled norm=" << std::sqrt(trialSquared)
             << ", accepted=" << accepted << nl;
         if (!accepted)
+        {
+            if (lastKineticFallback_)
+            {
+                leaveSourceUnchanged();
+                return;
+            }
             FatalErrorInFunction << "Coupled predicted line search failed. "
                 << "No reaction correction was applied." << exit(FatalError);
+        }
     }
     if (outputLevel_ >= 2) Info<< "Equilibrium neighbour response: global alpha=" << alpha
         << ", cap=" << relaxationCap << nl;
@@ -1547,6 +1647,11 @@ void reactionManager::applyTransportMatrixCorrection
             maxAbsDeltaLambda = max(maxAbsDeltaLambda, mag(direction[r][celli]));
     reduce(maxAbsDeltaLambda, maxOp<scalar>());
 
+    correctionBaseLambda_ = lambda_;
+    correctionAppliedLambda_.setSize(direction.size());
+    forAll(direction, r) correctionAppliedLambda_[r] = alpha*direction[r];
+    correctionOriginalRelaxation_ = alpha;
+    correctionAvailable_ = true;
     lastRelaxation_ = alpha;
     lastMaxDeltaLambda_ = alpha*maxAbsDeltaLambda;
     if (outputLevel_ >= 2)
@@ -1754,6 +1859,8 @@ void reactionManager::reportFailureReactionContributions
     {
         const reactionRecord& rec = reactions_[kineticReactionIndices_[k]];
         const scalar stoich = reactionStoich(rec, speciesI);
+        // Report every configured kinetic reaction, including zero contributions
+        // from reactions that do not directly involve the failing species.
         scalar value = ownerRank == Pstream::myProcNo() && ownerCell >= 0
             ? stepSize*stoich*kineticRates_[k][ownerCell] : scalar(0);
         reduce(value, sumOp<scalar>());
@@ -1785,7 +1892,7 @@ void reactionManager::reportCorrectionHistory() const
         << " mol/m3/s, Krylov iterations=" << lastKrylovIterations_
         << ", response solves=" << lastResponseCalls_
         << ", response iterations=" << lastResponseIterations_;
-    if (lastKineticFallback_) Info<< ", kinetic-response fallback";
+    if (lastKineticFallback_) Info<< ", safe-Newton reference used";
     Info<< nl;
 }
 

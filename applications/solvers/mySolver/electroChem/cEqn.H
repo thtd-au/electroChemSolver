@@ -168,10 +168,16 @@ forAll(c, i)
 
     if (minCi < -negativeConcentrationTolerance)
     {
-        if (permitInitialGuessRetry)
+        if (permitInitialGuessRetry || permitEquilibriumRetry)
         {
-            Info<< "    Rejecting initial equilibrium guess: "
-                << species[i] << " min(c)=" << minCi << " mol/m3" << nl;
+            if (permitInitialGuessRetry)
+                Info<< "    Rejecting initial equilibrium guess: "
+                    << species[i] << " min(c)=" << minCi << " mol/m3" << nl;
+            else
+            {
+                fallbackSpecies = species[i];
+                fallbackMinimum = minCi;
+            }
             transportGuessRejected = true;
             break; // Caller restores all species and reduces the lambda guess.
         }

@@ -110,6 +110,18 @@ class reactionManager
     List<scalarField> residual_;           // [equilibrium reaction][cell]
     List<scalarField> residualScale_;      // [equilibrium reaction][cell]
 
+    // Reference coefficients used by the last species transport matrices.
+    // Mutable only because implicitConsumption() is a read-only rate query
+    // that caches the linearization used by the response prediction.
+    mutable List<scalarField> kineticSinkReference_;
+    mutable List<scalarField> kineticConcentrationReference_;
+
+    // Last applied equilibrium increment, kept until the next correction.
+    List<scalarField> correctionBaseLambda_;
+    List<scalarField> correctionAppliedLambda_;
+    bool correctionAvailable_;
+    scalar correctionOriginalRelaxation_;
+
     scalarList equilibriumAbsTol_;
     scalarList equilibriumRelTol_;
     scalar equilibriumRelaxation_;
@@ -151,6 +163,7 @@ class reactionManager
     (
         const List<scalarField>& direction,
         const List<scalarField>& baseline,
+        const List<scalarField>& predictedBaseline,
         const List<scalarField>& kineticResponse,
         const scalar relaxationCap
     );
@@ -220,6 +233,9 @@ public:
     bool usingAcceptedEquilibriumGuess() const
     { return usingAcceptedEquilibriumGuess_; }
     void scaleInitialEquilibriumGuess(const scalar scale);
+    bool hasEquilibriumCorrection() const { return correctionAvailable_; }
+    // Scale ONLY the latest applied correction, retaining its base source.
+    void scaleLastEquilibriumCorrection(const scalar scale);
     void updateKineticRates();
 
     tmp<volScalarField> source
