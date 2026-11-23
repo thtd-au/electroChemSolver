@@ -666,7 +666,7 @@ void ButlerVolmer::report() const
 {
     const label level = picardOutputLevel(mesh_.time().controlDict());
     if (level < 0) return;
-    Info<< "  BV: " << (evaluated_ && converged_ ? "PASS" : "FAIL") << nl;
+    Info<< "    BV: " << (evaluated_ && converged_ ? "PASS" : "FAIL") << nl;
     if (!evaluated_)
     {
         Info<< "    state has not been evaluated" << nl;

@@ -153,7 +153,8 @@ const dictionary& controlDict = runTime.controlDict();
 // Profiling files and summaries are separate from the Picard convergence log.
 Switch profilingPrint(false);
 word profilingLogMode("false"); // false | minimal | full
-word picardLogMode("false");    // false | writeInterval | every
+word picardLogMode("false");    // false | writeInterval | every | positive time interval
+scalar picardLogInterval = -1; // simulation seconds; positive enables timed logging
 
 if (controlDict.found("profiling"))
 {
@@ -171,14 +172,42 @@ if (controlDict.found("profiling"))
     }
 }
 
-picardLogMode = controlDict.getOrDefault<word>("picardLog", "false");
+// A numeric entry is a fixed interval in simulation time. Read a token
+// instead of a word so OpenFOAM accepts entries such as `picardLog 1e-3;`.
+if (controlDict.found("picardLog"))
+{
+    const token logSetting(controlDict.lookup("picardLog"));
+    if (logSetting.isNumber())
+    {
+        picardLogInterval = logSetting.number();
+        if (!std::isfinite(picardLogInterval) || picardLogInterval <= 0)
+        {
+            FatalIOErrorInFunction(controlDict)
+                << "numeric picardLog interval must be positive and finite"
+                << exit(FatalIOError);
+        }
+        picardLogMode = "interval";
+    }
+    else if (logSetting.isWord())
+    {
+        picardLogMode = logSetting.wordToken();
+    }
+    else
+    {
+        FatalIOErrorInFunction(controlDict)
+            << "picardLog must be false, writeInterval, every, "
+            << "or a positive numeric time interval"
+            << exit(FatalIOError);
+    }
+}
 // Preserve old picardLog true as the normal field-write cadence.
 if (picardLogMode == "true") picardLogMode = "writeInterval";
 if (picardLogMode != "false" && picardLogMode != "writeInterval"
- && picardLogMode != "every")
+ && picardLogMode != "every" && picardLogMode != "interval")
 {
     FatalIOErrorInFunction(controlDict)
-        << "picardLog must be false, writeInterval, or every"
+        << "picardLog must be false, writeInterval, every, "
+        << "or a positive numeric time interval"
         << exit(FatalIOError);
 }
 

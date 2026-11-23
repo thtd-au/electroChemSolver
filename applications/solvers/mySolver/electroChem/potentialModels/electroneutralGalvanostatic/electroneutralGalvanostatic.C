@@ -494,7 +494,7 @@ void electroneutralGalvanostatic::report() const
     }
     reduce(maxAbs, maxOp<scalar>());
     reduce(maxRel, maxOp<scalar>());
-    Info<< "  EN: " << (evaluated_ && converged_ ? "PASS" : "FAIL") << nl
+    Info<< "    EN: " << (evaluated_ && converged_ ? "PASS" : "FAIL") << nl
         << "    max|E|=" << maxAbs << " mol/m3, maxRel=" << maxRel;
     if (!converged_) Info<< ", configured relaxation=" << relaxation_;
     Info<< nl;

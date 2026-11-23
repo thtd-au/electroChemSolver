@@ -168,16 +168,10 @@ forAll(c, i)
 
     if (minCi < -negativeConcentrationTolerance)
     {
-        if (permitInitialGuessRetry || permitEquilibriumRetry)
+        if (permitInitialGuessRetry)
         {
-            if (permitInitialGuessRetry)
-                Info<< "    Rejecting initial equilibrium guess: "
-                    << species[i] << " min(c)=" << minCi << " mol/m3" << nl;
-            else
-            {
-                fallbackSpecies = species[i];
-                fallbackMinimum = minCi;
-            }
+            Info<< "    Rejecting initial equilibrium guess: "
+                << species[i] << " min(c)=" << minCi << " mol/m3" << nl;
             transportGuessRejected = true;
             break; // Caller restores all species and reduces the lambda guess.
         }
@@ -319,6 +313,7 @@ forAll(c, i)
         currentMgr.reportCorrectionHistory();
         potentialMgr.reportCorrectionHistory();
         reactionMgr.reportCorrectionHistory();
+        reactionMgr.reportFailureSourceCancellation(i, ownerRank, ownerCell);
 
         FatalErrorInFunction
             << "Negative concentration after transport for "

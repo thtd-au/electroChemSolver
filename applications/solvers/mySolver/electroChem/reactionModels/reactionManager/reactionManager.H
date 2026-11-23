@@ -103,24 +103,16 @@ class reactionManager
     List<scalarField> kineticRates_;       // [kinetic reaction][cell]
     List<scalarField> lambda_;             // [equilibrium reaction][cell]
     List<scalarField> lastAcceptedLambda_; // Accepted physical-time state only
+    // Frozen semi-implicit sink and reference from transport assembly.
+    // Explicit reactions produce zero sink, so their response stays explicit.
+    mutable List<scalarField> kineticSinkReference_;
+    mutable List<scalarField> kineticConcentrationReference_;
     bool haveAcceptedEquilibriumSources_;
     word equilibriumInitialGuess_;        // zero | lastAccepted
     bool usingAcceptedEquilibriumGuess_;
     List<scalarField> transportResponse_;  // [species][cell], V/aP
     List<scalarField> residual_;           // [equilibrium reaction][cell]
     List<scalarField> residualScale_;      // [equilibrium reaction][cell]
-
-    // Reference coefficients used by the last species transport matrices.
-    // Mutable only because implicitConsumption() is a read-only rate query
-    // that caches the linearization used by the response prediction.
-    mutable List<scalarField> kineticSinkReference_;
-    mutable List<scalarField> kineticConcentrationReference_;
-
-    // Last applied equilibrium increment, kept until the next correction.
-    List<scalarField> correctionBaseLambda_;
-    List<scalarField> correctionAppliedLambda_;
-    bool correctionAvailable_;
-    scalar correctionOriginalRelaxation_;
 
     scalarList equilibriumAbsTol_;
     scalarList equilibriumRelTol_;
@@ -163,7 +155,6 @@ class reactionManager
     (
         const List<scalarField>& direction,
         const List<scalarField>& baseline,
-        const List<scalarField>& predictedBaseline,
         const List<scalarField>& kineticResponse,
         const scalar relaxationCap
     );
@@ -233,9 +224,6 @@ public:
     bool usingAcceptedEquilibriumGuess() const
     { return usingAcceptedEquilibriumGuess_; }
     void scaleInitialEquilibriumGuess(const scalar scale);
-    bool hasEquilibriumCorrection() const { return correctionAvailable_; }
-    // Scale ONLY the latest applied correction, retaining its base source.
-    void scaleLastEquilibriumCorrection(const scalar scale);
     void updateKineticRates();
 
     tmp<volScalarField> source
@@ -271,6 +259,13 @@ public:
         const scalar equilibriumTotal, const scalar stepSize
     ) const;
     void reportCorrectionHistory() const;
+    // Failure-only cancellation of stoichiometric equilibrium sources.
+    void reportFailureSourceCancellation
+    (
+        const label speciesI,
+        const label ownerRank,
+        const label ownerCell
+    ) const;
     bool equilibriumDiagnostics() const { return equilibriumDiagnostics_; }
     void readOutputControls();
     label transportLogLevel() const { return outputLevel_ >= 3 ? 1 : 0; }
