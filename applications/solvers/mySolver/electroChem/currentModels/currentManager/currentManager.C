@@ -1,5 +1,7 @@
 #include "currentManager.H"
 #include "HashTable.H"
+#include "labelList.H"
+#include "scalarList.H"
 
 namespace Foam
 {
@@ -35,91 +37,196 @@ currentModel::currentModel
     )
 {}
 
-void currentModel::writeElectrodeCurrent(const bool force) const
+void currentModel::writeElectrodeValues(const bool force) const
 {
-    // This is a snapshot of the stored model face currents, never a new
-    // kinetic evaluation or a boundary-condition update.
+    // Write snapshots of frozen electrode state only; no kinetic/root solves
+    // or boundary-condition evaluations take place here. The optional force
+    // flag is used by failure snapshots, matching the old current writer.
     const Time& runTime = mesh_.time();
     if (!force && !runTime.writeTime()) return;
 
     const dictionary& control = runTime.controlDict();
-    if (!control.found("electrodeCurrent")) return;
-    const dictionary& settings = control.subDict("electrodeCurrent");
-    if (!settings.getOrDefault<Switch>("write", false)) return;
+    const dictionary* currentSettings = nullptr;
+    const dictionary* potentialSettings = nullptr;
+    const char* currentPath = "electrodeValues/current";
 
-    // 'output' is intentional ('outpur' is not a recognized keyword).
-    const word mode(settings.getOrDefault<word>("output", "currentDensity"));
-    if (mode != "currentDensity" && mode != "current")
+    if (control.found("electrodeValues"))
     {
-        FatalIOErrorInFunction(settings)
-            << "electrodeCurrent/output must be currentDensity or current, "
-            << "found " << mode << exit(FatalIOError);
-    }
-    if (!settings.found("electrodePatches"))
-    {
-        FatalIOErrorInFunction(settings)
-            << "electrodeCurrent/electrodePatches is required when write=true. "
-            << "Use a list, e.g. (cathode anode)."
-            << exit(FatalIOError);
-    }
-    const wordList patches(settings.lookup("electrodePatches"));
-    if (patches.empty())
-    {
-        FatalIOErrorInFunction(settings)
-            << "electrodeCurrent/electrodePatches cannot be empty"
-            << exit(FatalIOError);
-    }
-
-    // surfaceScalarField is an OpenFOAM-native face field, preserving the
-    // exact boundary mesh topology, patch order and face indices.  'current'
-    // is signed face current [A] = outward j_n [A/m2] * face area [m2].
-    const bool integrated = (mode == "current");
-    surfaceScalarField output
-    (
-        IOobject
-        (
-            integrated ? "electrodeCurrent" : "electrodeCurrentDensity",
-            runTime.timeName(), mesh_,
-            IOobject::NO_READ, IOobject::NO_WRITE, false
-        ),
-        mesh_,
-        dimensionedScalar
-        (
-            "zero",
-            integrated
-                ? electrodeCurrentDensity_.dimensions()*dimArea
-                : electrodeCurrentDensity_.dimensions(),
-            0.0
-        )
-    );
-
-    forAll(patches, i)
-    {
-        const label patchi = mesh_.boundaryMesh().findPatchID(patches[i]);
-        if (patchi < 0)
+        if (control.found("electrodeCurrent"))
         {
-            FatalIOErrorInFunction(settings)
-                << "Unknown electrode patch '" << patches[i] << "'. "
-                << "Available patches: " << mesh_.boundaryMesh().names()
+            FatalIOErrorInFunction(control)
+                << "Specify either electrodeValues or the legacy "
+                << "electrodeCurrent block, not both"
                 << exit(FatalIOError);
         }
-        const fvsPatchScalarField& jn =
-            electrodeCurrentDensity_.boundaryField()[patchi];
-        fvsPatchScalarField& selected = output.boundaryFieldRef()[patchi];
-        if (integrated)
+        const dictionary& settings = control.subDict("electrodeValues");
+        if (settings.found("current"))
+            currentSettings = &settings.subDict("current");
+        if (settings.found("potential"))
+            potentialSettings = &settings.subDict("potential");
+    }
+    else if (control.found("electrodeCurrent"))
+    {
+        // Existing cases retain exactly their previous current output.
+        currentPath = "electrodeCurrent";
+        currentSettings = &control.subDict("electrodeCurrent");
+    }
+
+    const auto selectedPatchIDs = [&](const dictionary& settings,
+        const char* path) -> labelList
+    {
+        if (!settings.found("electrodePatches"))
         {
-            const scalarField& areas = mesh_.magSf().boundaryField()[patchi];
-            forAll(selected, facei) selected[facei] = jn[facei]*areas[facei];
+            FatalIOErrorInFunction(settings)
+                << path << "/electrodePatches is required when write=true. "
+                << "Use a list, e.g. (cathode anode)."
+                << exit(FatalIOError);
         }
-        else
+        const wordList patches(settings.lookup("electrodePatches"));
+        if (patches.empty())
         {
-            selected = jn;
+            FatalIOErrorInFunction(settings)
+                << path << "/electrodePatches cannot be empty"
+                << exit(FatalIOError);
+        }
+        labelList ids(patches.size());
+        forAll(patches, i)
+        {
+            ids[i] = mesh_.boundaryMesh().findPatchID(patches[i]);
+            if (ids[i] < 0)
+            {
+                FatalIOErrorInFunction(settings)
+                    << "Unknown electrode patch '" << patches[i] << "' in "
+                    << path << ". Available patches: "
+                    << mesh_.boundaryMesh().names()
+                    << exit(FatalIOError);
+            }
+        }
+        return ids;
+    };
+
+    // Validate *both* requested outputs before writing either one, avoiding
+    // partially written timestep data on an invalid dictionary.
+    bool writeCurrent = false;
+    bool integrated = false;
+    labelList currentPatches;
+    if (currentSettings)
+    {
+        const dictionary& settings = *currentSettings;
+        writeCurrent = settings.getOrDefault<Switch>("write", false);
+        if (writeCurrent)
+        {
+            const word mode
+            (
+                settings.getOrDefault<word>("output", "currentDensity")
+            );
+            if (mode != "currentDensity" && mode != "current")
+            {
+                FatalIOErrorInFunction(settings)
+                    << currentPath << "/output must be currentDensity or "
+                    << "current, found " << mode << exit(FatalIOError);
+            }
+            integrated = (mode == "current");
+            currentPatches = selectedPatchIDs(settings, currentPath);
         }
     }
 
-    // Explicit writing is required: this is an output-only NO_WRITE field.
-    // All MPI ranks write their local mesh/patch face ordering normally.
-    output.write();
+    bool writePotential = false;
+    labelList potentialPatches;
+    scalarList metalPotentials;
+    if (potentialSettings)
+    {
+        const dictionary& settings = *potentialSettings;
+        writePotential = settings.getOrDefault<Switch>("write", false);
+        if (writePotential)
+        {
+            potentialPatches = selectedPatchIDs
+            (
+                settings, "electrodeValues/potential"
+            );
+            metalPotentials.setSize(potentialPatches.size());
+            forAll(potentialPatches, i)
+            {
+                if (!electrodePotential(potentialPatches[i], metalPotentials[i]))
+                {
+                    FatalIOErrorInFunction(settings)
+                        << "No metal electrode potential (phiS) is available "
+                        << "for patch '"
+                        << mesh_.boundaryMesh()[potentialPatches[i]].name()
+                        << "'. electrodeValues/potential requires a configured "
+                        << "ButlerVolmer or concentrationButlerVolmer "
+                        << "electrode patch; constantCurrent does not solve phiS."
+                        << exit(FatalIOError);
+                }
+            }
+        }
+    }
+
+    if (writeCurrent)
+    {
+        // surfaceScalarField preserves the boundary topology and MPI face
+        // ordering. 'current' is signed outward j_n [A/m2] * area [m2].
+        surfaceScalarField output
+        (
+            IOobject
+            (
+                integrated ? "electrodeCurrent" : "electrodeCurrentDensity",
+                runTime.timeName(), mesh_,
+                IOobject::NO_READ, IOobject::NO_WRITE, false
+            ),
+            mesh_,
+            dimensionedScalar
+            (
+                "zero",
+                integrated
+                    ? electrodeCurrentDensity_.dimensions()*dimArea
+                    : electrodeCurrentDensity_.dimensions(),
+                0.0
+            )
+        );
+
+        forAll(currentPatches, i)
+        {
+            const label patchi = currentPatches[i];
+            const fvsPatchScalarField& jn =
+                electrodeCurrentDensity_.boundaryField()[patchi];
+            fvsPatchScalarField& selected = output.boundaryFieldRef()[patchi];
+            if (integrated)
+            {
+                const scalarField& areas =
+                    mesh_.magSf().boundaryField()[patchi];
+                forAll(selected, facei)
+                    selected[facei] = jn[facei]*areas[facei];
+            }
+            else
+            {
+                selected = jn;
+            }
+        }
+        output.write();
+    }
+
+    if (writePotential)
+    {
+        // The BV metal potential is uniform across each electrode patch.
+        // Other patches/faces remain zero, as for electrodeCurrentDensity.
+        surfaceScalarField output
+        (
+            IOobject
+            (
+                "electrodePotential", runTime.timeName(), mesh_,
+                IOobject::NO_READ, IOobject::NO_WRITE, false
+            ),
+            mesh_,
+            dimensionedScalar("zero", phiE_.dimensions(), 0.0)
+        );
+        forAll(potentialPatches, i)
+        {
+            output.boundaryFieldRef()[potentialPatches[i]] =
+                metalPotentials[i];
+        }
+        output.write();
+    }
 }
 
 autoPtr<currentModel> currentModel::New
@@ -197,9 +304,9 @@ void currentManager::writeFailureSnapshot
 {
     // Failure field output is intentionally silent; the failure report
     // identifies the species, cell and most recent correction history.
-    // electrodeCurrent/write is an explicit write-time output (NO_WRITE),
-    // so include it only if enabled, even on a non-scheduled failure time.
-    model_->writeElectrodeCurrent(true);
+    // Electrode outputs are explicit NO_WRITE snapshots. If requested,
+    // include their frozen values on non-scheduled failure times too.
+    model_->writeElectrodeValues(true);
 
     writeRegisteredFailureFields<volScalarField>(mesh);
     writeRegisteredFailureFields<volVectorField>(mesh);

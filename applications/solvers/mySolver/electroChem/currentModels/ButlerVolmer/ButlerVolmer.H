@@ -85,6 +85,7 @@ public:
     virtual bool converged() const;
     virtual void report() const;
     virtual void writeDiagnostics();
+    virtual bool electrodePotential(const label patchi, scalar& value) const;
     virtual void reportCorrectionHistory() const;
 };
 

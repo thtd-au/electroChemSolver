@@ -713,6 +713,25 @@ void ButlerVolmer::reportCorrectionHistory() const
     Info<< nl;
 }
 
+bool ButlerVolmer::electrodePotential
+(
+    const label patchi,
+    scalar& value
+) const
+{
+    // phiS_ is the equipotential metal potential [V], not phiE at the
+    // electrolyte boundary. Both BV models share this implementation.
+    forAll(patchIDs_, e)
+    {
+        if (patchIDs_[e] == patchi)
+        {
+            value = phiS_[e];
+            return true;
+        }
+    }
+    return false;
+}
+
 void ButlerVolmer::writeDiagnostics()
 {
     // Accepted-state diagnostics only. Never solve a root or evaluate a BC here.

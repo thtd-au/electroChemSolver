@@ -60,9 +60,16 @@ public:
     virtual void writeDiagnostics() {}
     virtual void reportCorrectionHistory() const {}
 
-    // Native OpenFOAM face-field output at normal controlDict write times.
-    // Uses the last accepted/currently frozen per-face electrode currents.
-    void writeElectrodeCurrent(const bool force = false) const;
+    // Electrode metal potentials are available only in the BV current models.
+    // Returns false if this model has no metal potential for this patch.
+    virtual bool electrodePotential(const label, scalar&) const
+    {
+        return false;
+    }
+
+    // Explicit, independently configured native OpenFOAM face-field outputs
+    // at controlDict write times, using the last frozen electrode state.
+    void writeElectrodeValues(const bool force = false) const;
 
     const surfaceScalarField& electrodeCurrentDensity() const
     {
@@ -95,7 +102,7 @@ public:
     // On failure, write only normal AUTO_WRITE registered fields.
     void reportCorrectionHistory() const { model_->reportCorrectionHistory(); }
     void writeFailureSnapshot(const fvMesh& mesh) const;
-    void writeElectrodeCurrent() const { model_->writeElectrodeCurrent(); }
+    void writeElectrodeValues() const { model_->writeElectrodeValues(); }
 
     const surfaceScalarField& electrodeCurrentDensity() const
     {

@@ -555,7 +555,7 @@ int main(int argc, char *argv[])
         }
 
         currentMgr.writeDiagnostics();
-        currentMgr.writeElectrodeCurrent();
+        currentMgr.writeElectrodeValues();
 
         // Optional summary of the final transport state before clipping.
         if (printCFieldsBeforeClipping)
