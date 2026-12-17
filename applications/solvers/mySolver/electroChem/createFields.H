@@ -961,6 +961,26 @@ potentialManager potentialMgr
     Fdim
 );
 
+// Model compatibility / startup audit. This does not introduce a separate
+// flow-only mode: the existing managers remain authoritative for physics.
+if (!potentialMgr.active() && currentMgr.requiresPotentialCoupling())
+{
+    FatalIOErrorInFunction(electroChemistry)
+        << "A current model requiring potential coupling cannot be used "
+        << "with potential/model none. Use constantCurrent for the "
+        << "zero-current / no-potential transport baseline."
+        << exit(FatalIOError);
+}
+Info<< "Physics configuration:" << nl
+    << "    current model: "
+    << electroChemistry.subDict("current").get<word>("model") << nl
+    << "    potential model: "
+    << electroChemistry.subDict("potential").get<word>("model") << nl
+    << "    transported species: " << species.size() - 1 << nl
+    << "    kinetic reactions: " << reactionMgr.nKineticReactions() << nl
+    << "    equilibrium reactions: " << reactionMgr.nEquilibriumReactions()
+    << nl << endl;
+
 
 //
 // ############################################ diagnostics fields  ############################################

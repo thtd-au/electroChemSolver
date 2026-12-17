@@ -1,0 +1,76 @@
+--- a/polyTopoChange/polyTopoChange/addPatchCellLayer.C
++++ b/polyTopoChange/polyTopoChange/addPatchCellLayer.C
+@@ -1312,6 +1312,73 @@
+ 
+ 
+ 
++    // EXPERIMENTAL L10: preserve local serial cyclic patch identity.
++    // Do not sync patch IDs: the two sides have different patch labels.
++    // Parallel processorCyclic handling is deliberately unchanged.
++    if (!Pstream::parRun())
++    {
++        label nCyclicAssigned = 0;
++        forAll(edgeFaces, edgei)
++        {
++            if
++            (
++                edgeFaces[edgei].size() != 1
++             || globalEdgeFaces[edgei].size() != 2
++             || edgePatchID[edgei] != -1
++            )
++            {
++                continue;
++            }
++
++            const label ownFacei =
++                pp.addressing()[edgeFaces[edgei][0]];
++            const labelList& meshFaces = mesh.edgeFaces
++            (
++                meshEdges[edgei],
++                dynMeshEdgeFaces
++            );
++
++            label cyclicFacei = -1;
++            for (const label facei : meshFaces)
++            {
++                if (facei == ownFacei || mesh.isInternalFace(facei))
++                {
++                    continue;
++                }
++                const label patchi = patches.whichPatch(facei);
++                if (patchi >= 0 && patches[patchi].type() == "cyclic")
++                {
++                    if (cyclicFacei != -1)
++                    {
++                        FatalErrorInFunction
++                            << "Ambiguous local cyclic face at extrusion edge "
++                            << edgei << exit(FatalError);
++                    }
++                    cyclicFacei = facei;
++                }
++            }
++
++            if (cyclicFacei != -1)
++            {
++                setFaceProps
++                (
++                    mesh,
++                    pp,
++                    edgei,
++                    cyclicFacei,
++                    edgePatchID[edgei],
++                    edgeZoneID[edgei],
++                    edgeFlip[edgei],
++                    inflateFaceID[edgei]
++                );
++                ++nCyclicAssigned;
++            }
++        }
++        Info<< "PeriodicLayer L10: assigned local cyclic side patches for "
++            << nCyclicAssigned << " edges" << endl;
++    }
++
++
+     // Now hopefully every boundary edge has a edge patch. Check
+     if (debug)
+     {
