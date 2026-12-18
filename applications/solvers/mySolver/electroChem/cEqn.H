@@ -106,12 +106,73 @@ forAll(c, i)
     // Retain the options matrix from this assembly for failure-only accounting.
     // It is evaluated exactly once, as in the original equation.
     tmp<fvScalarMatrix> tOptions(fvOptions(ci));
+
+    // Standard runtime boundary evaluation at a controlled point after
+    // the frozen source has been registered. No custom BC type is named.
+    // Only offset fields need this extra phase. The scoped registry
+    // marker permits collectives exclusively during this evaluation.
+    if (jumpOwners[i] >= 0)
+    {
+        ci.correctBoundaryConditions();
+        const fvScalarMatrix& opt = tOptions();
+        scalar optionMagnitude = sum(mag(opt.source()));
+        if (opt.hasDiag()) optionMagnitude += sum(mag(opt.diag()));
+        bool hasOptions = optionMagnitude > 0 || opt.hasUpper() || opt.hasLower();
+        reduce(hasOptions, orOp<bool>());
+        {
+            IOdictionary phase
+            (
+                IOobject("speciesBoundaryUpdate", runTime.timeName(), mesh,
+                         IOobject::NO_READ, IOobject::NO_WRITE, true)
+            );
+            if (!phase.registered())
+                FatalErrorInFunction << "Cannot register species assembly phase"
+                    << exit(FatalError);
+            phase.add("field", ci.name());
+            phase.add("potentialActive", Switch(potentialMgr.active()));
+            phase.add("localTimeStepping", Switch(LTS));
+            phase.add("speciesOptions", Switch(hasOptions));
+            phase.add("meshChanging", Switch(mesh.changing() || mesh.moving()));
+            const word timeScheme(mesh.ddtScheme("ddt(" + ci.name() + ")"));
+            phase.add("timeScheme", timeScheme);
+
+            // Supply generic local assembly data. No dependency on the
+            // particular runtime boundary type or on the reaction model.
+            phase.add("phiName", phi.name());
+            phase.add("volumeSourceRate",
+                sum(tReactionSource().primitiveField()*mesh.V()));
+            scalarList wallDiffusionRates(mesh.boundary().size(), 0.0);
+            forAll(mesh.boundary(), p)
+            {
+                if (mesh.boundaryMesh()[p].coupled()
+                 || !mesh.boundary()[p].size()) continue;
+                const tmp<scalarField> grad = ci.boundaryField()[p].snGrad();
+                wallDiffusionRates[p] = sum
+                (
+                    Di.boundaryField()[p]*grad()
+                   *mesh.magSf().boundaryField()[p]
+                );
+            }
+            phase.add("wallDiffusionRates", wallDiffusionRates);
+
+            // Explicit standard virtual call on every rank, including
+            // zero-sized owner patches. No reductions during subsequent
+            // ordinary BC evaluation/linear solves.
+            ci.boundaryFieldRef()[jumpOwners[i]].updateCoeffs();
+        }
+        ci.correctBoundaryConditions();
+    }
+
+    // Retain original operator matrices for general conservation output.
+    tmp<fvScalarMatrix> tAdvective(fvm::div(phi, ci));
+    tmp<fvScalarMatrix> tLaplacian(fvm::laplacian(Di, ci));
+
     fvScalarMatrix ciEqn
     (
         fvm::ddt(ci)
-      + fvm::div(phi, ci)
+      + tAdvective()
      ==
-        fvm::laplacian(Di, ci)
+        tLaplacian()
       + tMigrationSource()
       + tReactionSource()
       + tOptions()
@@ -119,6 +180,11 @@ forAll(c, i)
       - fvm::Sp(tImplicitSink(), ci)
     );
 
+    if (!diagConservationActive)
+    {
+        tAdvective.clear();
+        tLaplacian.clear();
+    }
     ciEqn.relax();
     fvOptions.constrain(ciEqn);
 
@@ -149,6 +215,29 @@ forAll(c, i)
             << " finalResidual=" << transportPerformance.finalResidual()
             << " iterations=" << transportPerformance.nIterations()
             << " converged=" << transportPerformance.converged() << nl;
+    }
+
+    if (diagConservationActive)
+    {
+        const tmp<surfaceScalarField> adv(tAdvective().flux());
+        const tmp<surfaceScalarField> diff(tLaplacian().flux());
+        vectorField& rates = speciesBoundaryFlux[i];
+        rates.setSize(mesh.boundary().size(), vector::zero);
+        forAll(mesh.boundary(), p)
+        {
+            // Processor interfaces cancel in the global domain integral.
+            // Cyclic boundary faces are included; do not assume cancellation.
+            if (isA<processorPolyPatch>(mesh.boundaryMesh()[p])) continue;
+            rates[p] = vector
+            (
+                sum(adv().boundaryField()[p]),
+               -sum(diff().boundaryField()[p]),
+               -sum(migrationFlux.boundaryField()[p])
+            );
+            reduce(rates[p], sumOp<vector>());
+        }
+        speciesImplicitRate[i] = gSum(tImplicitSink().primitiveField()
+            *(cBeforeSolve - ci.primitiveField())*mesh.V());
     }
 
     fvOptions.correct(ci);

@@ -4,6 +4,7 @@ derivedFvPatchFields/PotentialFlux/zeroCurrentPotentialFlux.C
 derivedFvPatchFields/MolarConcentration/inertMolarConcentration.C
 derivedFvPatchFields/MolarConcentration/pHMolarConcentration.C
 derivedFvPatchFields/MolarConcentration/chargeBalancedConcentration.C
+derivedFvPatchFields/MolarConcentration/dynamicJump.C
 
 LIB = $(FOAM_USER_LIBBIN)/libCustomBCs
 

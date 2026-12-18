@@ -33,6 +33,17 @@ forAll(Y, i)
     {
         Y[i] = c[i]*Mi/rho;
         Y[i].correctBoundaryConditions();
+        // Derived Y is output/closure only. Preserve the concentration's
+        // actual patch values instead of re-applying ordinary cyclic Y.
+        if (commonJumpOwner >= 0)
+        {
+            forAll(Y[i].boundaryField(), p)
+            {
+                if (isA<fixedJumpFvPatchScalarField>(c[i].boundaryField()[p]))
+                    Y[i].boundaryFieldRef()[p] ==
+                        (c[i].boundaryField()[p]*Mi.value()/rho.value());
+            }
+        }
 
         const scalar minYi = gMin(Y[i].primitiveField());
         if (minYi < 0.0)
@@ -76,5 +87,35 @@ dimensionedScalar Minert
 );
 
 c[inertIndex] = rho*Y[inertIndex]/Minert;
+if (commonJumpOwner >= 0)
+{
+    // Inert is algebraic, not independently transported. Apply the
+    // mass-weighted offset to its owner so the translated neighbours also
+    // obey sum(M_i*c_i) = rho.
+    auto& inertBC = refCast<fixedJumpFvPatchScalarField>
+    (
+        c[inertIndex].boundaryFieldRef()[commonJumpOwner]
+    );
+    scalarField J(inertBC.size(), 0.0);
+    forAll(c, i)
+    {
+        if (i == inertIndex || jumpOwners[i] < 0) continue;
+        const auto& bc = refCast<const fixedJumpFvPatchScalarField>
+        (
+            c[i].boundaryField()[commonJumpOwner]
+        );
+        J -= bc.jump()()*molarMassDict.get<scalar>(species[i])/Minert.value();
+    }
+    inertBC.setJump(J);
+}
 c[inertIndex].correctBoundaryConditions();
+if (commonJumpOwner >= 0)
+{
+    forAll(Y[inertIndex].boundaryField(), p)
+    {
+        if (isA<fixedJumpFvPatchScalarField>(c[inertIndex].boundaryField()[p]))
+            Y[inertIndex].boundaryFieldRef()[p] ==
+                (c[inertIndex].boundaryField()[p]*Minert.value()/rho.value());
+    }
+}
 

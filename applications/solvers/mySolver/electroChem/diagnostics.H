@@ -99,6 +99,10 @@
 
     static autoPtr<OFstream> transportLogPtr;
     static autoPtr<OFstream> conservationLogPtr;
+    static autoPtr<OFstream> boundaryFluxLogPtr;
+    static autoPtr<OFstream> stepBalanceLogPtr;
+    static autoPtr<OFstream> coupledOffsetLogPtr;
+    static List<scalar> cumulativeImplicitCorrection;
     static autoPtr<OFstream> saturationLogPtr;
     static autoPtr<OFstream> DebyeLogPtr;
 
@@ -110,6 +114,7 @@
     {
         N0.setSize(c.size(), 0.0);
         cumulativeAdvection.setSize(c.size(), 0.0);
+        cumulativeImplicitCorrection.setSize(c.size(), 0.0);
         cumulativeDiffusion.setSize(c.size(), 0.0);
         cumulativeMigration.setSize(c.size(), 0.0);
         cumulativeReaction.setSize(c.size(), 0.0);
@@ -214,6 +219,26 @@
                     conservationLogPtr()
                         << "# time species residual relativeResidual"
                         << nl;
+                }
+            }
+
+            if (diagConservationLog)
+            {
+                boundaryFluxLogPtr.reset(new OFstream(diagDir/"boundaryFluxes.dat"));
+                boundaryFluxLogPtr().precision(12);
+                boundaryFluxLogPtr() << "# time species patch advOut_mol_s diffOut_mol_s migOut_mol_s" << nl;
+                stepBalanceLogPtr.reset(new OFstream(diagDir/"speciesBalance.dat"));
+                stepBalanceLogPtr().precision(12);
+                stepBalanceLogPtr() << "# time species dNdt_mol_s advOut_mol_s diffOut_mol_s "
+                    << "migOut_mol_s Svol_mol_s implicitCorrection_mol_s "
+                    << "physicalResidual_mol_s correctedResidual_mol_s cumulativeCorrectedResidual_mol" << nl;
+                if (commonJumpOwner >= 0)
+                {
+                    coupledOffsetLogPtr.reset(new OFstream(diagDir/"coupledOffsetBalance.dat"));
+                    coupledOffsetLogPtr().precision(12);
+                    coupledOffsetLogPtr() << "# time species owner neighbour Qowner_m3_s "
+                        << "expectedAdvOut_mol_s actualAdvOut_mol_s diffOut_mol_s "
+                        << "migOut_mol_s advError_mol_s minTranslated_mol_m3" << nl;
                 }
             }
 
@@ -489,80 +514,57 @@
             const word& specieName = species[i];
             const volScalarField& ci = c[i];
 
-            const volScalarField& Di = effectiveDiffusivities[i];
-
-            scalar zi = 0.0;
-
-            if (zDictPtr)
+            // The final accepted operator fluxes, globally reduced per
+            // original boundary patch. All physical boundaries and cyclic
+            // faces contribute; ordinary processor interfaces cancel.
+            vector net(vector::zero);
+            const vectorField& patchRates = speciesBoundaryFlux[i];
+            forAll(mesh.boundary(), p)
             {
-                zi =
-                    zDictPtr->getOrDefault<scalar>
-                    (
-                        specieName,
-                        0.0
-                    );
+                if (isA<processorPolyPatch>(mesh.boundaryMesh()[p])) continue;
+                net += patchRates[p];
+                if (diagLogTime && diagConservationLog && boundaryFluxLogPtr.valid())
+                    boundaryFluxLogPtr() << runTime.value() << ' ' << specieName
+                        << ' ' << mesh.boundary()[p].name() << ' '
+                        << patchRates[p].x() << ' ' << patchRates[p].y() << ' '
+                        << patchRates[p].z() << nl;
             }
+            const scalar advOutRate = net.x();
+            const scalar diffOutRate = net.y();
+            const scalar migOutRate = net.z();
+            cumulativeImplicitCorrection[i] += speciesImplicitRate[i]*dt;
 
-            // Outward boundary rates [mol/s].  These are converted below
-            // into signed additions to the domain by changing their sign.
-            scalar advOutRate = 0.0;
-            scalar diffOutRate = 0.0;
-            scalar migOutRate = 0.0;
-
-            forAll(mesh.boundary(), patchi)
+            // Observe any native fixedJump-derived scalar pair without
+            // knowing the particular runtime condition that set its offset.
+            if (jumpOwners[i] >= 0)
             {
-                if (mesh.boundaryMesh()[patchi].coupled())
-                {
-                    continue;
-                }
-
-                if (conservationPatchRole[patchi] == 0)
-                {
-                    continue;
-                }
-
-                const fvPatchScalarField& cp =
-                    ci.boundaryField()[patchi];
-
-                const fvsPatchScalarField& phip =
-                    phi.boundaryField()[patchi];
-
-                const fvsPatchScalarField& magSfp =
-                    mesh.magSf().boundaryField()[patchi];
-
-                tmp<scalarField> tsnGradCp = cp.snGrad();
-                const scalarField& snGradCp = tsnGradCp();
-
-                const fvPatchScalarField& phiEp =
-                    phiE.boundaryField()[patchi];
-                scalarField snGradPhiE(phiEp.size(), 0.0);
-                if (potentialMgr.active()) snGradPhiE = phiEp.snGrad();
-
-                forAll(cp, facei)
-                {
-                    // Positive values are outward from the domain.
-                    advOutRate +=
-                        cp[facei]*phip[facei];
-
-                    diffOutRate +=
-                       -Di.boundaryField()[patchi][facei]
-                       *snGradCp[facei]
-                       *magSfp[facei];
-
-                    migOutRate +=
-                       -Di.boundaryField()[patchi][facei]
-                       *zi
-                       *Fdim.value()
-                       /(Rgas.value()*T.value())
-                       *cp[facei]
-                       *snGradPhiE[facei]
-                       *magSfp[facei];
-                }
+                const label p = jumpOwners[i];
+                const auto& bc = refCast<const fixedJumpFvPatchScalarField>
+                    (ci.boundaryField()[p]);
+                const label n = bc.cyclicPatch().neighbPatchID();
+                const scalar Qowner = gSum(phi.boundaryField()[p]);
+                const scalar expected = -gSum(phi.boundaryField()[p]*bc.jump()());
+                const vector actual = patchRates[p] + patchRates[n];
+                scalar minTranslated = GREAT;
+                const tmp<scalarField> own = ci.boundaryField()[p].patchNeighbourField();
+                const tmp<scalarField> nbr = ci.boundaryField()[n].patchNeighbourField();
+                forAll(own(), f) minTranslated = min(minTranslated, own()[f]);
+                forAll(nbr(), f) minTranslated = min(minTranslated, nbr()[f]);
+                reduce(minTranslated, minOp<scalar>());
+                if (diagConservationPrint)
+                    Info<< "  coupled offset " << specieName
+                        << ": expected/actual advective export="
+                        << expected << '/' << actual.x() << " mol/s"
+                        << " net diffusive export=" << actual.y()
+                        << " min translated c=" << minTranslated << nl;
+                if (diagLogTime && diagConservationLog && coupledOffsetLogPtr.valid())
+                    coupledOffsetLogPtr() << runTime.value() << ' ' << specieName
+                        << ' ' << mesh.boundary()[p].name()
+                        << ' ' << mesh.boundary()[n].name() << ' '
+                        << Qowner << ' ' << expected << ' ' << actual.x() << ' '
+                        << actual.y() << ' ' << actual.z() << ' '
+                        << actual.x()-expected << ' ' << minTranslated << nl;
             }
-
-            reduce(advOutRate, sumOp<scalar>());
-            reduce(diffOutRate, sumOp<scalar>());
-            reduce(migOutRate, sumOp<scalar>());
 
             // Positive cumulative transport means net addition to the domain.
             cumulativeAdvection[i] += -advOutRate*dt;
@@ -611,6 +613,25 @@
 
             const scalar relativeResidual =
                 residual/(scale + SMALL);
+
+            const scalar dNdt = (Nt - speciesPreviousInventory[i])/dt;
+            speciesPreviousInventory[i] = Nt;
+            const scalar stepResidual = dNdt + advOutRate + diffOutRate
+                + migOutRate - reactionRate;
+            if (diagConservationPrint)
+                Info<< "  " << specieName << " dN/dt=" << dNdt
+                    << " physical residual=" << stepResidual
+                    << " implicit correction=" << speciesImplicitRate[i]
+                    << " corrected residual=" << stepResidual-speciesImplicitRate[i]
+                    << " mol/s" << nl;
+            if (diagLogTime && diagConservationLog && stepBalanceLogPtr.valid())
+                stepBalanceLogPtr() << runTime.value() << ' ' << specieName << ' '
+                    << dNdt << ' ' << advOutRate << ' ' << diffOutRate << ' '
+                    << migOutRate << ' ' << reactionRate << ' '
+                    << speciesImplicitRate[i] << ' ' << stepResidual << ' '
+                    << stepResidual-speciesImplicitRate[i] << ' '
+                    << residual-cumulativeImplicitCorrection[i] << nl;
+
 
             if (diagConservationPrint)
             {
@@ -982,6 +1003,23 @@ if (diagDebyeActive
         const scalar maxNonInertExcess =
             max(maxNonInertSum - 1.0, 0.0);
 
+        if (commonJumpOwner >= 0)
+        {
+            scalar maxPatchClosure = 0;
+            const auto& bc = refCast<const fixedJumpFvPatchScalarField>
+                (c[inertIndex].boundaryField()[commonJumpOwner]);
+            const label nbr = bc.cyclicPatch().neighbPatchID();
+            for (const label p : {commonJumpOwner, nbr})
+            {
+                scalarField total(Y[inertIndex].boundaryField()[p].size(), 0.0);
+                forAll(Y, i) total += Y[i].boundaryField()[p];
+                forAll(total, f)
+                    maxPatchClosure = max(maxPatchClosure, mag(total[f]-1));
+            }
+            reduce(maxPatchClosure, maxOp<scalar>());
+            Info<< "Coupled offset mass-fraction closure: max patch |sum(Y)-1| = "
+                << maxPatchClosure << nl;
+        }
         Info<< "Inert closure diagnostics:" << nl
             << "  max|sum(Y)-1| = "
             << maxResidual << nl

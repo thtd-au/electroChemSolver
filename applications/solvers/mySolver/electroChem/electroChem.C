@@ -10,6 +10,8 @@
 #include "reactionManager.H"
 #include "potentialManager.H"
 #include "currentManager.H"
+#include "fixedJumpFvPatchFields.H"
+#include "processorPolyPatch.H"
 #include "OSspecific.H"
 #include <fstream>
 #include <chrono>
@@ -36,6 +38,54 @@ int main(int argc, char *argv[])
     #include "initContinuityErrs.H"
     #include "createDyMControls.H"
     #include "createFields.H"
+    // Native OpenFOAM interfaces only: no custom library header/link.
+    // Identify coupled offset fields consistently on all ranks, even
+    // when an original cyclic patch has zero local faces.
+    labelList jumpOwners(c.size(), -1);
+    label commonJumpOwner = -1;
+    forAll(c, i)
+    {
+        forAll(c[i].boundaryField(), p)
+        {
+            if (isA<processorPolyPatch>(mesh.boundaryMesh()[p])) continue;
+            const auto* bc = isA<fixedJumpFvPatchScalarField>(c[i].boundaryField()[p]);
+            label localOwner = (bc && bc->cyclicPatch().owner()) ? p : -1;
+            label minOwner = localOwner, maxOwner = localOwner;
+            reduce(minOwner, minOp<label>());
+            reduce(maxOwner, maxOp<label>());
+            if (minOwner != maxOwner)
+                FatalErrorInFunction << "Inconsistent coupled offset patch across ranks"
+                    << exit(FatalError);
+            if (localOwner < 0) continue;
+            if (jumpOwners[i] >= 0)
+                FatalErrorInFunction << "One offset pair per species is supported"
+                    << exit(FatalError);
+            const label nbr = bc->cyclicPatch().neighbPatchID();
+            if (!isA<fixedJumpFvPatchScalarField>(c[i].boundaryField()[nbr]))
+                FatalErrorInFunction << "Both sides must use a coupled offset field"
+                    << exit(FatalError);
+            jumpOwners[i] = p;
+            if (i != inertIndex)
+            {
+                if (commonJumpOwner >= 0 && commonJumpOwner != p)
+                    FatalErrorInFunction << "Use a common offset pair for inert closure"
+                        << exit(FatalError);
+                commonJumpOwner = p;
+            }
+        }
+        if (diagConservationActive && i != inertIndex)
+            mesh.setFluxRequired(c[i].name());
+    }
+    if (jumpOwners[inertIndex] != commonJumpOwner)
+        FatalErrorInFunction << "The inert species needs the same offset pair"
+            << exit(FatalError);
+
+    // Per-patch numerical outward flux snapshots (advection, diffusion,
+    // migration) from the last accepted species sweep.
+    List<vectorField> speciesBoundaryFlux(c.size());
+    scalarList speciesImplicitRate(c.size(), 0.0);
+    scalarList speciesPreviousInventory(initialSpeciesInventory);
+
     // Only needed by the solver time loop, not postProcess.H.
     const bool profilingLog = (profilingLogMode != "false");
     const bool profilingEnabled = profilingPrint || profilingLog;
@@ -196,6 +246,9 @@ int main(int argc, char *argv[])
 
                 if (mesh.changing())
                 {
+                    if (commonJumpOwner >= 0)
+                        FatalErrorInFunction << "Coupled offset transport requires "
+                            << "a stationary mesh in this version" << exit(FatalError);
                     MRF.update();
 
                     if (correctPhi)
