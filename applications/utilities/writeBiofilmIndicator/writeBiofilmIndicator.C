@@ -9,11 +9,11 @@ int main(int argc, char *argv[])
 {
     argList::addNote
     (
-        "Write a binary volScalarField from an existing biofilm cellZone. "
-        "No simulation, reaction fields, or biofilm activation is required."
+        "Write a binary volScalarField from the active biofilm cellZone. "
+        "Inactive or absent biofilm configuration writes zeros."
     );
     timeSelector::addOptions();
-    argList::addOption("zone", "name", "Override biofilmProperties biofilm.cellZone");
+    argList::addOption("zone", "name", "Explicitly inspect this zone regardless of biofilm activation");
 
     #include "setRootCase.H"
     #include "createTime.H"
@@ -21,9 +21,11 @@ int main(int argc, char *argv[])
     #include "createMesh.H"
 
     word zoneName;
+    bool active = false;
     if (args.found("zone"))
     {
         zoneName = args.get<word>("zone");
+        active = true;
     }
     else
     {
@@ -32,10 +34,16 @@ int main(int argc, char *argv[])
             IOobject
             (
                 "biofilmProperties", runTime.constant(), mesh,
-                IOobject::MUST_READ, IOobject::NO_WRITE, false
+                IOobject::READ_IF_PRESENT, IOobject::NO_WRITE, false
             )
         );
-        zoneName = properties.subDict("biofilm").get<word>("cellZone");
+        const dictionary* filmDict = properties.found("biofilm")
+            ? &properties.subDict("biofilm") : nullptr;
+        active = filmDict && filmDict->getOrDefault<Switch>("active", false);
+        if (active)
+        {
+            zoneName = filmDict->get<word>("cellZone");
+        }
     }
 
     forAll(timeDirs, timei)
@@ -43,8 +51,8 @@ int main(int argc, char *argv[])
         runTime.setTime(timeDirs[timei], timei);
         mesh.readUpdate();
 
-        const label zonei = mesh.cellZones().findZoneID(zoneName);
-        if (zonei < 0)
+        const label zonei = active ? mesh.cellZones().findZoneID(zoneName) : -1;
+        if (active && zonei < 0)
         {
             FatalErrorInFunction
                 << "Cell zone '" << zoneName << "' not found. "
@@ -52,7 +60,6 @@ int main(int argc, char *argv[])
                 << mesh.cellZones().names() << exit(FatalError);
         }
 
-        const labelList& cells = mesh.cellZones()[zonei];
         volScalarField indicator
         (
             IOobject
@@ -64,10 +71,16 @@ int main(int argc, char *argv[])
         );
 
         scalar filmVolume = 0;
-        forAll(cells, i)
+        label nFilm = 0;
+        if (active)
         {
-            indicator[cells[i]] = 1;
-            filmVolume += mesh.V()[cells[i]];
+            const labelList& cells = mesh.cellZones()[zonei];
+            nFilm = cells.size();
+            forAll(cells, i)
+            {
+                indicator[cells[i]] = 1;
+                filmVolume += mesh.V()[cells[i]];
+            }
         }
 
         // Copy adjacent cell values to patches for visualization.
@@ -78,7 +91,6 @@ int main(int argc, char *argv[])
                 indicator.boundaryField()[p].patchInternalField();
         }
 
-        label nFilm = cells.size();
         label nTotal = mesh.nCells();
         scalar fluidVolume = sum(mesh.V()).value();
         reduce(nFilm, sumOp<label>());
@@ -86,7 +98,7 @@ int main(int argc, char *argv[])
         reduce(filmVolume, sumOp<scalar>());
         reduce(fluidVolume, sumOp<scalar>());
 
-        if (!nFilm)
+        if (active && !nFilm)
             WarningInFunction << "The selected zone is globally empty." << nl;
 
         const scalar indicatorMin = gMin(indicator.primitiveField());
@@ -98,7 +110,8 @@ int main(int argc, char *argv[])
         }
 
         Info<< "Time = " << runTime.timeName() << nl
-            << "Zone: " << zoneName << nl
+            << "Biofilm selection: " << (active ? "active" : "inactive (all zeros)") << nl
+            << "Zone: " << (active ? zoneName : word("none")) << nl
             << "Film cells / total cells: " << nFilm << " / " << nTotal << nl
             << "Fluid volume [m3]: " << fluidVolume << nl
             << "Biofilm volume [m3]: " << filmVolume << nl
