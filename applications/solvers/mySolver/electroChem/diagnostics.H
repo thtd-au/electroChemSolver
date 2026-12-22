@@ -232,7 +232,7 @@
                 stepBalanceLogPtr() << "# time species dNdt_mol_s advOut_mol_s diffOut_mol_s "
                     << "migOut_mol_s Svol_mol_s implicitCorrection_mol_s "
                     << "physicalResidual_mol_s correctedResidual_mol_s cumulativeCorrectedResidual_mol" << nl;
-                if (commonJumpOwner >= 0)
+                if (!commonJumpOwners.empty())
                 {
                     coupledOffsetLogPtr.reset(new OFstream(diagDir/"coupledOffsetBalance.dat"));
                     coupledOffsetLogPtr().precision(12);
@@ -536,9 +536,12 @@
 
             // Observe any native fixedJump-derived scalar pair without
             // knowing the particular runtime condition that set its offset.
-            if (jumpOwners[i] >= 0)
+            scalar expectedTotal = 0;
+            vector actualTotal(vector::zero);
+            scalar translatedMinimum = GREAT;
+            forAll(jumpOwners[i], pairi)
             {
-                const label p = jumpOwners[i];
+                const label p = jumpOwners[i][pairi];
                 const auto& bc = refCast<const fixedJumpFvPatchScalarField>
                     (ci.boundaryField()[p]);
                 const label n = bc.cyclicPatch().neighbPatchID();
@@ -551,8 +554,12 @@
                 forAll(own(), f) minTranslated = min(minTranslated, own()[f]);
                 forAll(nbr(), f) minTranslated = min(minTranslated, nbr()[f]);
                 reduce(minTranslated, minOp<scalar>());
+                expectedTotal += expected;
+                actualTotal += actual;
+                translatedMinimum = min(translatedMinimum, minTranslated);
                 if (diagConservationPrint)
-                    Info<< "  coupled offset " << specieName
+                    Info<< "  coupled offset " << specieName << " "
+                        << mesh.boundary()[p].name() << "/" << mesh.boundary()[n].name()
                         << ": expected/actual advective export="
                         << expected << '/' << actual.x() << " mol/s"
                         << " net diffusive export=" << actual.y()
@@ -564,6 +571,21 @@
                         << Qowner << ' ' << expected << ' ' << actual.x() << ' '
                         << actual.y() << ' ' << actual.z() << ' '
                         << actual.x()-expected << ' ' << minTranslated << nl;
+            }
+
+            if (jumpOwners[i].size() > 1)
+            {
+                if (diagConservationPrint)
+                    Info<< "  combined offsets " << specieName
+                        << " expected/actual advective export="
+                        << expectedTotal << '/' << actualTotal.x()
+                        << " mol/s, net diffusion=" << actualTotal.y() << nl;
+                if (diagLogTime && diagConservationLog && coupledOffsetLogPtr.valid())
+                    coupledOffsetLogPtr() << "# group time=" << runTime.value()
+                        << " species=" << specieName << " expectedAdvOut=" << expectedTotal
+                        << " actualAdvOut=" << actualTotal.x() << " diffOut=" << actualTotal.y()
+                        << " migOut=" << actualTotal.z() << " advError=" << actualTotal.x()-expectedTotal
+                        << " minTranslated=" << translatedMinimum << nl;
             }
 
             // Positive cumulative transport means net addition to the domain.
@@ -1003,18 +1025,22 @@ if (diagDebyeActive
         const scalar maxNonInertExcess =
             max(maxNonInertSum - 1.0, 0.0);
 
-        if (commonJumpOwner >= 0)
+        if (!commonJumpOwners.empty())
         {
             scalar maxPatchClosure = 0;
-            const auto& bc = refCast<const fixedJumpFvPatchScalarField>
-                (c[inertIndex].boundaryField()[commonJumpOwner]);
-            const label nbr = bc.cyclicPatch().neighbPatchID();
-            for (const label p : {commonJumpOwner, nbr})
+            forAll(commonJumpOwners, pairi)
             {
-                scalarField total(Y[inertIndex].boundaryField()[p].size(), 0.0);
-                forAll(Y, i) total += Y[i].boundaryField()[p];
-                forAll(total, f)
-                    maxPatchClosure = max(maxPatchClosure, mag(total[f]-1));
+                const label commonJumpOwner = commonJumpOwners[pairi];
+                const auto& bc = refCast<const fixedJumpFvPatchScalarField>
+                    (c[inertIndex].boundaryField()[commonJumpOwner]);
+                const label nbr = bc.cyclicPatch().neighbPatchID();
+                for (const label p : {commonJumpOwner, nbr})
+                {
+                    scalarField total(Y[inertIndex].boundaryField()[p].size(), 0.0);
+                    forAll(Y, i) total += Y[i].boundaryField()[p];
+                    forAll(total, f)
+                        maxPatchClosure = max(maxPatchClosure, mag(total[f]-1));
+                }
             }
             reduce(maxPatchClosure, maxOp<scalar>());
             Info<< "Coupled offset mass-fraction closure: max patch |sum(Y)-1| = "

@@ -9,7 +9,8 @@
 namespace Foam
 {
 
-// Uniform, signed concentration offset on one conformal cyclic pair.
+// Uniform, signed concentration offset on each conformal cyclic pair.
+// The first owner coordinates all offsets for the current transport assembly.
 // No source is added to the transport equation by this class.
 class dynamicJump : public fixedJumpFvPatchScalarField
 {
@@ -17,6 +18,26 @@ class dynamicJump : public fixedJumpFvPatchScalarField
     wordList sourcePatches_;
     scalar minFlowRate_;
     scalar fractionToBoundary_;
+
+    struct jumpPair
+    {
+        scalar q = 0, sign = 1, lower = 0, upper = 0;
+        scalar target = 0, native = 0;
+    };
+
+    static bool projectJumps
+    (
+        List<jumpPair>& pairs, scalar source, scalar threshold,
+        scalar& alpha, scalar& exported, bool& low
+    );
+
+    void applyProjected
+    (
+        const volScalarField& c, const surfaceScalarField& phi, label nFaces,
+        scalar ownMin, scalar otherMin, scalar Q, scalar volumeSource,
+        scalar surfaceSource, scalar target, scalar J, bool lowFlow,
+        bool multi, bool first, scalar alpha, scalar exported
+    );
 
 public:
     TypeName("dynamicJump");

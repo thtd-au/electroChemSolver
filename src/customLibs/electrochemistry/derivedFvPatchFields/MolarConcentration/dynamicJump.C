@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "dynamicJump.H"
+#include <algorithm>
 #include "cyclicFvPatch.H"
 #include "processorCyclicPolyPatch.H"
 #include "processorPolyPatch.H"
@@ -80,6 +81,48 @@ dynamicJump::dynamicJump
     fractionToBoundary_(rhs.fractionToBoundary_)
 {}
 
+// Equal-pitch orthogonal periods. q and target use the configured outlet
+// direction. Bounds and native use fixedJump's neighbour-minus-owner sign.
+bool dynamicJump::projectJumps
+(
+    List<jumpPair>& pairs, scalar source, scalar threshold,
+    scalar& alpha, scalar& exported, bool& low
+)
+{
+    if (pairs.empty() || !std::isfinite(source)
+        || !std::isfinite(threshold) || threshold <= 0) return false;
+    scalar norm = 0;
+    for (const auto& p : pairs)
+    {
+        if (!std::isfinite(p.q) || !std::isfinite(p.lower)
+            || !std::isfinite(p.upper) || p.lower > 0 || p.upper < 0
+            || std::abs(p.sign) != 1) return false;
+        norm = std::hypot(norm, p.q);
+    }
+    if (!std::isfinite(norm)) return false;
+    low = norm < threshold;
+    alpha = low ? 0 : 1;
+    exported = 0;
+    for (auto& p : pairs)
+    {
+        if (low || p.q == 0) p.target = 0;
+        else if (pairs.size() == 1) p.target = source/p.q;
+        else p.target = (source/norm)*(p.q/norm);
+        if (!std::isfinite(p.target)) return false;
+        const scalar j = p.sign*p.target;
+        if (j > p.upper) alpha = std::min(alpha, p.upper/j);
+        if (j < p.lower) alpha = std::min(alpha, p.lower/j);
+    }
+    for (auto& p : pairs)
+    {
+        const scalar j = p.sign*p.target;
+        // Exact legacy clamp for a single pair. Guard roundoff at shared bounds.
+        p.native = std::max(p.lower, std::min(p.upper, pairs.size()==1 ? j : alpha*j));
+        exported += p.q*p.sign*p.native;
+    }
+    return std::isfinite(exported);
+}
+
 void dynamicJump::updateCoeffs()
 {
     const fvMesh& mesh = patch().boundaryMesh().mesh();
@@ -97,8 +140,8 @@ void dynamicJump::updateCoeffs()
         return;
     }
 
-    const IOdictionary& phase =
-        mesh.lookupObject<IOdictionary>("speciesBoundaryUpdate");
+    IOdictionary& phase =
+        mesh.lookupObjectRef<IOdictionary>("speciesBoundaryUpdate");
     if (phase.get<word>("field") != internalField().name())
     {
         Base::updateCoeffs();
@@ -120,57 +163,98 @@ void dynamicJump::updateCoeffs()
             << exit(FatalError);
     }
 
-    const volScalarField& c =
-        mesh.lookupObject<volScalarField>(internalField().name());
+    // Explicit, deterministic entry on every rank. No state persists across
+    // Picard assemblies. Support the old single-owner solver as well.
+    labelList owners(1, patch().index());
+    if (phase.found("offsetOwners")) owners = phase.get<labelList>("offsetOwners");
+    if (owners.empty() || owners.size() > 3)
+        FatalErrorInFunction << "Expected one to three Cartesian offset pairs"
+            << exit(FatalError);
+    if (phase.found("offsetGroupApplied"))
+    {
+        Base::updateCoeffs();
+        return;
+    }
+    if (owners[0] != patch().index())
+        FatalErrorInFunction << "Offset group must start at the first owner"
+            << exit(FatalError);
+
+    volScalarField& c = mesh.lookupObjectRef<volScalarField>(internalField().name());
     const surfaceScalarField& phi =
         mesh.lookupObject<surfaceScalarField>(phase.get<word>("phiName"));
-    const label owner = patch().index();
-    const label nbr = cyclicPatch().neighbPatchID();
-    if (!isA<dynamicJump>(c.boundaryField()[nbr])
-     || (outletPatch_ != mesh.boundary()[owner].name()
-         && outletPatch_ != mesh.boundary()[nbr].name()))
+    List<jumpPair> pairs(owners.size());
+    scalarList ownMins(owners.size(), GREAT), otherMins(owners.size(), GREAT);
+    labelList counts(owners.size(), 0);
+    scalar totalScale = 0;
+    forAll(owners, k)
     {
-        FatalErrorInFunction << c.name()
-            << ": both cyclic sides must use dynamicJump and outletPatch "
-            << "must identify one of them." << exit(FatalError);
-    }
-
-    // Reject split offsets: processorCyclic does not transfer this jump.
-    label splitFaces = 0;
-    forAll(mesh.boundaryMesh(), p)
-    {
-        const polyPatch& pp = mesh.boundaryMesh()[p];
-        if (isA<processorCyclicPolyPatch>(pp))
+        const label owner = owners[k];
+        const auto& bc = refCast<const dynamicJump>(c.boundaryField()[owner]);
+        if (!bc.cyclicPatch().owner() || bc.sourcePatches_ != sourcePatches_
+         || bc.minFlowRate_ != minFlowRate_ || (k && owner <= owners[k-1]))
+            FatalErrorInFunction << c.name()
+                << ": use ordered owners, identical sourcePatches and minFlowRate"
+                << exit(FatalError);
+        const label nbr = bc.cyclicPatch().neighbPatchID();
+        if (!isA<dynamicJump>(c.boundaryField()[nbr])
+         || (bc.outletPatch_ != mesh.boundary()[owner].name()
+             && bc.outletPatch_ != mesh.boundary()[nbr].name()))
         {
-            const auto& pc = refCast<const processorCyclicPolyPatch>(pp);
-            if (pc.referPatchID() == owner || pc.referPatchID() == nbr)
-                splitFaces += pp.size();
+            FatalErrorInFunction << c.name()
+                << ": both cyclic sides must use dynamicJump and outletPatch "
+                << "must identify one of them." << exit(FatalError);
         }
-    }
-    reduce(splitFaces, sumOp<label>());
-    if (splitFaces)
-    {
-        FatalErrorInFunction << c.name() << ": " << splitFaces
-            << " processorCyclic faces split the dynamicJump pair. "
-            << "Preserve both patches or run serial." << exit(FatalError);
-    }
-    label nFaces = patch().size();
-    reduce(nFaces, sumOp<label>());
-    if (!nFaces)
-        FatalErrorInFunction << "Empty dynamicJump pair" << exit(FatalError);
 
-    const bool ownerOut = patch().name() == outletPatch_;
-    const label out = ownerOut ? owner : nbr;
-    const label in = ownerOut ? nbr : owner;
+        // Reject split offsets: processorCyclic does not transfer this jump.
+        label splitFaces = 0;
+        forAll(mesh.boundaryMesh(), p)
+        {
+            const polyPatch& pp = mesh.boundaryMesh()[p];
+            if (isA<processorCyclicPolyPatch>(pp))
+            {
+                const auto& pc = refCast<const processorCyclicPolyPatch>(pp);
+                if (pc.referPatchID() == owner || pc.referPatchID() == nbr)
+                    splitFaces += pp.size();
+            }
+        }
+        reduce(splitFaces, sumOp<label>());
+        if (splitFaces)
+        {
+            FatalErrorInFunction << c.name() << ": " << splitFaces
+                << " processorCyclic faces split the dynamicJump pair. "
+                << "Preserve both patches or run serial." << exit(FatalError);
+        }
+        label nFaces = bc.patch().size();
+        reduce(nFaces, sumOp<label>());
+        if (!nFaces)
+            FatalErrorInFunction << "Empty dynamicJump pair" << exit(FatalError);
 
-    const scalar Q = gSum(phi.boundaryField()[out]);
-    const scalar inQ = gSum(phi.boundaryField()[in]);
-    const scalar flowScale = gSum(mag(phi.boundaryField()[out]))
-                           + gSum(mag(phi.boundaryField()[in]));
-    if (mag(inQ + Q) > 1e-8*flowScale + minFlowRate_)
-        FatalErrorInFunction << c.name()
-            << ": unmatched volumetric flux on jump pair, in/out = "
-            << inQ << '/' << Q << exit(FatalError);
+        const bool ownerOut = bc.patch().name() == bc.outletPatch_;
+        const label out = ownerOut ? owner : nbr;
+        const label in = ownerOut ? nbr : owner;
+
+        const scalar Q = gSum(phi.boundaryField()[out]);
+        const scalar inQ = gSum(phi.boundaryField()[in]);
+        const scalar flowScale = gSum(mag(phi.boundaryField()[out]))
+                               + gSum(mag(phi.boundaryField()[in]));
+        if (mag(inQ + Q) > 1e-8*flowScale + minFlowRate_)
+            FatalErrorInFunction << c.name()
+                << ": unmatched volumetric flux on jump pair, in/out = "
+                << inQ << '/' << Q << exit(FatalError);
+        counts[k] = nFaces;
+        totalScale += flowScale;
+        auto& pair = pairs[k];
+        pair.q = Q;
+        pair.sign = ownerOut ? -1 : 1;
+        const tmp<scalarField> own = c.boundaryField()[owner].patchInternalField();
+        const tmp<scalarField> other = c.boundaryField()[nbr].patchInternalField();
+        forAll(own(), f) ownMins[k] = min(ownMins[k], own()[f]);
+        forAll(other(), f) otherMins[k] = min(otherMins[k], other()[f]);
+        reduce(ownMins[k], minOp<scalar>());
+        reduce(otherMins[k], minOp<scalar>());
+        pair.lower = -max(scalar(0), ownMins[k])*bc.fractionToBoundary_;
+        pair.upper = max(scalar(0), otherMins[k])*bc.fractionToBoundary_;
+    }
 
     // Data come from the frozen transport assembly, not reaction-specific
     // objects. Local rates are reduced here on all ranks.
@@ -192,35 +276,50 @@ void dynamicJump::updateCoeffs()
                 FatalErrorInFunction << "Duplicate source patch "
                     << sourcePatches_[j] << exit(FatalError);
         const scalar sourceFlow = gSum(mag(phi.boundaryField()[p]));
-        if (sourceFlow > 1e-8*flowScale + minFlowRate_)
+        if (sourceFlow > 1e-8*totalScale + minFlowRate_)
             FatalErrorInFunction << "sourcePatches must be impermeable: "
                 << sourcePatches_[j] << exit(FatalError);
         surfaceSource += wallRates[p];
     }
     reduce(surfaceSource, sumOp<scalar>());
 
-    const bool lowFlow = mag(Q) < minFlowRate_;
-    const scalar target = lowFlow ? scalar(0) : (volumeSource + surfaceSource)/Q;
+    scalar alpha = 0, exported = 0;
+    bool lowFlow = false;
+    if (!projectJumps(pairs, volumeSource + surfaceSource,
+                      minFlowRate_, alpha, exported, lowFlow))
+        FatalErrorInFunction << "Invalid projection for " << c.name()
+            << exit(FatalError);
+    auto& boundary = c.boundaryFieldRef(false);
+    forAll(owners, k)
+    {
+        const auto& pair = pairs[k];
+        refCast<dynamicJump>(boundary[owners[k]]).applyProjected
+        (
+            c, phi, counts[k], ownMins[k], otherMins[k], pair.q,
+            volumeSource, surfaceSource, pair.target, pair.native, lowFlow,
+            owners.size() > 1, k == 0, alpha, exported
+        );
+    }
+    phase.add("offsetGroupApplied", Switch(true));
+    Base::updateCoeffs();
+}
 
-    // Native fixedJump stores neighbour-minus-owner.
-    // Limit both translated cell values; never clip the solved field.
+void dynamicJump::applyProjected
+(
+    const volScalarField& c, const surfaceScalarField& phi, label nFaces,
+    scalar ownMin, scalar otherMin, scalar Q, scalar volumeSource,
+    scalar surfaceSource, scalar target, scalar J, bool lowFlow,
+    bool multi, bool first, scalar alpha, scalar exported
+)
+{
+    const fvMesh& mesh = patch().boundaryMesh().mesh();
+    const label owner = patch().index();
+    const label nbr = cyclicPatch().neighbPatchID();
+    const bool ownerOut = patch().name() == outletPatch_;
+    const label out = ownerOut ? owner : nbr;
+    const label in = ownerOut ? nbr : owner;
     const scalar sign = ownerOut ? -1 : 1;
     const scalar requested = sign*target;
-    const tmp<scalarField> own = c.boundaryField()[owner].patchInternalField();
-    const tmp<scalarField> other = c.boundaryField()[nbr].patchInternalField();
-    scalar ownMin = GREAT, otherMin = GREAT;
-    forAll(own(), f) ownMin = min(ownMin, own()[f]);
-    forAll(other(), f) otherMin = min(otherMin, other()[f]);
-    reduce(ownMin, minOp<scalar>());
-    reduce(otherMin, minOp<scalar>());
-    const scalar upper = max(scalar(0), otherMin)*fractionToBoundary_;
-    const scalar lower = -max(scalar(0), ownMin)*fractionToBoundary_;
-    const scalar J = max(lower, min(upper, requested));
-    if (!std::isfinite(volumeSource) || !std::isfinite(surfaceSource)
-     || !std::isfinite(Q) || !std::isfinite(target) || !std::isfinite(J))
-        FatalErrorInFunction << "Non-finite jump for " << c.name()
-            << exit(FatalError);
-
     setJump(J);
 
     // The jump itself is independent of diagnostics. Both switches are
@@ -258,9 +357,20 @@ void dynamicJump::updateCoeffs()
     }
     if (!printJump && !logTime)
     {
-        Base::updateCoeffs();
         return;
     }
+
+    if (multi && first)
+    {
+        const scalar source = volumeSource + surfaceSource;
+        if (printJump)
+            Info<< "dynamicJumpGroup: " << c.name()
+                << " source=" << source << " alpha=" << alpha
+                << " modelExport=" << exported << " unexported=" << source-exported
+                << " lowFlow=" << lowFlow << nl;
+    }
+    const tmp<scalarField> own = c.boundaryField()[owner].patchInternalField();
+    const tmp<scalarField> other = c.boundaryField()[nbr].patchInternalField();
 
     if (printJump)
     {
@@ -331,7 +441,7 @@ void dynamicJump::updateCoeffs()
     const scalar availableMin = donorOwner ? ownMin : otherMin;
     const scalar uniformCapacity =
         mag(Q)*fractionToBoundary_*max(scalar(0), availableMin);
-    const scalar requiredRate = mag(volumeSource + surfaceSource);
+    const scalar requiredRate = multi ? mag(Q*target) : mag(volumeSource + surfaceSource);
 
     // All rates here are magnitudes. forwardCapacity is a hypothetical
     // bound if the offset is zero on reverse/zero-flow faces. It is not
@@ -390,6 +500,15 @@ void dynamicJump::updateCoeffs()
                 << "limitedForwardFaces forwardFaces limitedForwardFlowFraction"
                 << '\n';
 
+        if (multi && first)
+        {
+            output << std::setprecision(12) << "# group time=" << runTime.value()
+                   << " field=" << c.name().c_str() << " alpha=" << alpha
+                   << " source=" << volumeSource + surfaceSource
+                   << " modelExport=" << exported
+                   << " unexported=" << volumeSource + surfaceSource - exported
+                   << " lowFlow=" << lowFlow << '\n';
+        }
         output << std::setprecision(12)
             << runTime.value() << ' ' << c.name().c_str() << ' '
             << outletPatch_.c_str() << ' '
@@ -414,7 +533,6 @@ void dynamicJump::updateCoeffs()
                 << exit(FatalError);
     }
 
-    Base::updateCoeffs();
 }
 
 void dynamicJump::write(Ostream& os) const

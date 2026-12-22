@@ -41,14 +41,21 @@ int main(int argc, char *argv[])
     // Native OpenFOAM interfaces only: no custom library header/link.
     // Identify coupled offset fields consistently on all ranks, even
     // when an original cyclic patch has zero local faces.
-    labelList jumpOwners(c.size(), -1);
-    label commonJumpOwner = -1;
+    List<labelList> jumpOwners(c.size());
+    labelList commonJumpOwners;
     forAll(c, i)
     {
         forAll(c[i].boundaryField(), p)
         {
             if (isA<processorPolyPatch>(mesh.boundaryMesh()[p])) continue;
             const auto* bc = isA<fixedJumpFvPatchScalarField>(c[i].boundaryField()[p]);
+            if (bc && !bc->cyclicPatch().owner())
+            {
+                const label other = bc->cyclicPatch().neighbPatchID();
+                if (!isA<fixedJumpFvPatchScalarField>(c[i].boundaryField()[other]))
+                    FatalErrorInFunction << "Missing owner offset on " << c[i].name()
+                        << " patch " << mesh.boundary()[other].name() << exit(FatalError);
+            }
             label localOwner = (bc && bc->cyclicPatch().owner()) ? p : -1;
             label minOwner = localOwner, maxOwner = localOwner;
             reduce(minOwner, minOp<label>());
@@ -57,27 +64,26 @@ int main(int argc, char *argv[])
                 FatalErrorInFunction << "Inconsistent coupled offset patch across ranks"
                     << exit(FatalError);
             if (localOwner < 0) continue;
-            if (jumpOwners[i] >= 0)
-                FatalErrorInFunction << "One offset pair per species is supported"
-                    << exit(FatalError);
             const label nbr = bc->cyclicPatch().neighbPatchID();
             if (!isA<fixedJumpFvPatchScalarField>(c[i].boundaryField()[nbr]))
                 FatalErrorInFunction << "Both sides must use a coupled offset field"
                     << exit(FatalError);
-            jumpOwners[i] = p;
-            if (i != inertIndex)
-            {
-                if (commonJumpOwner >= 0 && commonJumpOwner != p)
-                    FatalErrorInFunction << "Use a common offset pair for inert closure"
-                        << exit(FatalError);
-                commonJumpOwner = p;
-            }
+            jumpOwners[i].append(p);
+        }
+        // Boundary index order is common to all ranks, even for empty patches.
+        if (i != inertIndex && !jumpOwners[i].empty())
+        {
+            if (commonJumpOwners.empty()) commonJumpOwners = jumpOwners[i];
+            if (commonJumpOwners != jumpOwners[i])
+                FatalErrorInFunction << "Offset species must use the same set of "
+                    << "cyclic pairs for inert closure: " << c[i].name()
+                    << exit(FatalError);
         }
         if (diagConservationActive && i != inertIndex)
             mesh.setFluxRequired(c[i].name());
     }
-    if (jumpOwners[inertIndex] != commonJumpOwner)
-        FatalErrorInFunction << "The inert species needs the same offset pair"
+    if (jumpOwners[inertIndex] != commonJumpOwners)
+        FatalErrorInFunction << "The inert species needs the same offset pairs"
             << exit(FatalError);
 
     // Per-patch numerical outward flux snapshots (advection, diffusion,
@@ -246,7 +252,7 @@ int main(int argc, char *argv[])
 
                 if (mesh.changing())
                 {
-                    if (commonJumpOwner >= 0)
+                    if (!commonJumpOwners.empty())
                         FatalErrorInFunction << "Coupled offset transport requires "
                             << "a stationary mesh in this version" << exit(FatalError);
                     MRF.update();

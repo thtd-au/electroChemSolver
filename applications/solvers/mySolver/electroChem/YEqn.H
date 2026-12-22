@@ -35,7 +35,7 @@ forAll(Y, i)
         Y[i].correctBoundaryConditions();
         // Derived Y is output/closure only. Preserve the concentration's
         // actual patch values instead of re-applying ordinary cyclic Y.
-        if (commonJumpOwner >= 0)
+        if (!commonJumpOwners.empty())
         {
             forAll(Y[i].boundaryField(), p)
             {
@@ -87,8 +87,9 @@ dimensionedScalar Minert
 );
 
 c[inertIndex] = rho*Y[inertIndex]/Minert;
-if (commonJumpOwner >= 0)
+forAll(commonJumpOwners, pairi)
 {
+    const label commonJumpOwner = commonJumpOwners[pairi];
     // Inert is algebraic, not independently transported. Apply the
     // mass-weighted offset to its owner so the translated neighbours also
     // obey sum(M_i*c_i) = rho.
@@ -99,7 +100,7 @@ if (commonJumpOwner >= 0)
     scalarField J(inertBC.size(), 0.0);
     forAll(c, i)
     {
-        if (i == inertIndex || jumpOwners[i] < 0) continue;
+        if (i == inertIndex || jumpOwners[i].empty()) continue;
         const auto& bc = refCast<const fixedJumpFvPatchScalarField>
         (
             c[i].boundaryField()[commonJumpOwner]
@@ -109,7 +110,7 @@ if (commonJumpOwner >= 0)
     inertBC.setJump(J);
 }
 c[inertIndex].correctBoundaryConditions();
-if (commonJumpOwner >= 0)
+if (!commonJumpOwners.empty())
 {
     forAll(Y[inertIndex].boundaryField(), p)
     {

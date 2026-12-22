@@ -111,7 +111,7 @@ forAll(c, i)
     // the frozen source has been registered. No custom BC type is named.
     // Only offset fields need this extra phase. The scoped registry
     // marker permits collectives exclusively during this evaluation.
-    if (jumpOwners[i] >= 0)
+    if (!jumpOwners[i].empty())
     {
         ci.correctBoundaryConditions();
         const fvScalarMatrix& opt = tOptions();
@@ -158,7 +158,18 @@ forAll(c, i)
             // Explicit standard virtual call on every rank, including
             // zero-sized owner patches. No reductions during subsequent
             // ordinary BC evaluation/linear solves.
-            ci.boundaryFieldRef()[jumpOwners[i]].updateCoeffs();
+            const labelList& owners = jumpOwners[i];
+            phase.add("offsetOwners", owners);
+            forAll(owners, k)
+            {
+                ci.boundaryFieldRef()[owners[k]].updateCoeffs();
+                // Fail closed on an old library that would count S on every pair.
+                if (k == 0 && owners.size() > 1 && !phase.found("offsetGroupApplied"))
+                    FatalErrorInFunction << ci.name()
+                        << ": first offset BC did not coordinate multiple pairs. "
+                        << "Check BC types and rebuild the loaded library."
+                        << exit(FatalError);
+            }
         }
         ci.correctBoundaryConditions();
     }
